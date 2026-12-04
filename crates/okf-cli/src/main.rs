@@ -187,15 +187,29 @@ enum Command {
         #[arg(long, default_value_t = 300)]
         debounce_ms: u64,
     },
-    /// Validate that a directory is a conformant OKF bundle.
+    /// Validate an OKF bundle: OKF 0.3 conformance, and okf-rs's own
+    /// quality checks. Fails on an error of the classes it runs.
     Validate {
         /// Defaults to the value in `okf.toml`, or `knowledge`.
         bundle: Option<PathBuf>,
         /// Project directory to look up `okf.toml` in (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
-        /// Treat orphaned-concept warnings as failures too (for CI gating).
-        #[arg(long)]
+        /// Run only the OKF 0.3 conformance checks. Never fails on a valid
+        /// OKF bundle, whoever wrote it.
+        #[arg(long, conflicts_with_all = ["quality", "all"])]
+        conformance: bool,
+        /// Run only okf-rs's quality checks: links, relationships,
+        /// duplicates and orphans.
+        #[arg(long, conflicts_with_all = ["conformance", "all"])]
+        quality: bool,
+        /// Run both classes of checks (the default).
+        #[arg(long, conflicts_with_all = ["conformance", "quality"])]
+        all: bool,
+        /// Also fail on orphaned concepts and on a missing root `index.md`
+        /// (for CI gating). These are quality findings, so `--ci` can't be
+        /// combined with `--conformance`.
+        #[arg(long, conflicts_with = "conformance")]
         ci: bool,
     },
     /// Search an OKF bundle by symbol, type, or tag.
@@ -691,8 +705,20 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Validate {
             bundle,
             project,
+            conformance,
+            quality,
+            all: _,
             ci,
-        } => cmd_validate(bundle, &project, ci),
+        } => {
+            let scope = if conformance {
+                okf_validator::Scope::Conformance
+            } else if quality {
+                okf_validator::Scope::Quality
+            } else {
+                okf_validator::Scope::All
+            };
+            cmd_validate(bundle, &project, scope, ci)
+        }
         Command::Search {
             query,
             bundle,
@@ -1483,7 +1509,12 @@ fn cmd_watch(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_validate(bundle: Option<PathBuf>, project: &std::path::Path, ci: bool) -> Result<ExitCode> {
+fn cmd_validate(
+    bundle: Option<PathBuf>,
+    project: &std::path::Path,
+    scope: okf_validator::Scope,
+    ci: bool,
+) -> Result<ExitCode> {
     // Falls back to the raw (uncanonicalized) path rather than erroring:
     // validating a bundle with no accompanying project checkout (e.g. one
     // fetched from elsewhere) is a legitimate use, and `--project` simply
@@ -1492,7 +1523,7 @@ fn cmd_validate(bundle: Option<PathBuf>, project: &std::path::Path, ci: bool) ->
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
     let bundle = resolve_bundle_arg(&project_root, bundle);
-    let report = okf_validator::validate_bundle(&bundle)?;
+    let report = okf_validator::validate_bundle_with(&bundle, scope)?;
 
     if report.issues.is_empty() {
         println!("{} — no issues found", bundle.display());
@@ -1504,15 +1535,24 @@ fn cmd_validate(bundle: Option<PathBuf>, project: &std::path::Path, ci: bool) ->
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        println!("{label}: {}: {}", issue.file, issue.message);
+        println!(
+            "{label}[{}]: {}: {}",
+            issue.class.as_str(),
+            issue.file,
+            issue.message
+        );
     }
 
     // `--ci` only promotes orphan warnings to failures, per its help text
-    // and the README's documented behavior — every other warning class
-    // (redundant duplicate links, the actor-format convention, relationship
-    // provenance/symmetry mismatches) is advisory by design (spec §7, §11)
-    // and stays non-fatal even under `--ci`. See issue #23.
-    let fail = report.has_errors() || (ci && report.has_warning_of_kind(IssueKind::Orphan));
+    // and the README's documented behavior, plus a missing root `index.md`,
+    // which skips the orphan check. Every other warning class (redundant
+    // duplicate links, relationship provenance/symmetry mismatches, the
+    // conformance warnings) is advisory by design (OKF §11) and stays
+    // non-fatal even under `--ci`. See issue #23.
+    let fail = report.has_errors()
+        || (ci
+            && (report.has_warning_of_kind(IssueKind::Orphan)
+                || report.has_warning_of_kind(IssueKind::MissingRootIndex)));
     if fail {
         Ok(ExitCode::FAILURE)
     } else {

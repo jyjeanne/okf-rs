@@ -9,6 +9,8 @@
 //!   the relationship model (like `okf-graph`) work from a bundle on disk
 //!   instead of re-analyzing the project.
 
+pub mod conformance;
+
 use crate::frontmatter::{self, Frontmatter};
 use crate::lifecycle::Lifecycle;
 use crate::{timestamp, values};
@@ -163,10 +165,15 @@ pub struct RootMetadata {
 impl RootMetadata {
     /// Reads the bundle-root `index.md` of the bundle at `bundle_dir`.
     /// Every field is empty when there is no root `index.md` or it has no
-    /// frontmatter. Fails when the file can't be read, or its frontmatter
-    /// is unterminated or isn't a YAML mapping.
+    /// frontmatter. A root `index.md` that is a symbolic link counts as
+    /// missing, as it does for [`walk`]: it may point outside the bundle
+    /// root (§3.2, §11.2). Fails when the file can't be read, or its
+    /// frontmatter is unterminated or isn't a YAML mapping.
     pub fn read(bundle_dir: &Path) -> Result<RootMetadata> {
         let path = bundle_dir.join("index.md");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(RootMetadata::default());
+        }
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -701,6 +708,22 @@ mod tests {
             Some(crate::path::Resolved::Missing("a/b/link.md".to_string()))
         );
         assert!(read_bundle(dir.path()).unwrap().is_empty());
+    }
+
+    /// A root `index.md` that is a symbolic link is missing for
+    /// `RootMetadata::read`, as it is for the walker.
+    #[cfg(unix)]
+    #[test]
+    fn root_metadata_does_not_follow_a_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "index.md", "---\ntitle: Outside\n---\n");
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path().join("index.md"), dir.path().join("index.md")).unwrap();
+        assert_eq!(
+            RootMetadata::read(dir.path()).unwrap(),
+            RootMetadata::default()
+        );
     }
 
     #[test]

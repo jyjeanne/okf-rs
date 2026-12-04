@@ -1194,11 +1194,9 @@ name = "okf-validator"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "chrono",
- "serde",
+ "okf-parser",
  "serde_yaml",
  "tempfile",
- "walkdir",
 ]
 
 [[package]]

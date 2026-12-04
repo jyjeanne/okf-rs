@@ -10,6 +10,7 @@ use std::fmt;
 pub mod bundle;
 pub mod frontmatter;
 pub mod lifecycle;
+pub mod markdown;
 pub mod path;
 pub mod timestamp;
 pub mod values;

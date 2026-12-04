@@ -43,16 +43,27 @@ pub fn tags(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// A short text form of a value, to show a value that has the wrong shape.
+/// A short, one-line text form of a value, to show a value that has the
+/// wrong shape: lists and mappings in YAML flow style (`[a, b]`,
+/// `{by: x}`).
 pub fn display(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        other => serde_yaml::to_string(other)
-            .map(|text| text.trim_end().to_string())
-            .unwrap_or_default(),
+        Value::Sequence(items) => {
+            let items: Vec<String> = items.iter().map(display).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Mapping(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", display(k), display(v)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::Tagged(tagged) => format!("{} {}", tagged.tag, display(&tagged.value)),
     }
 }
 
@@ -80,6 +91,13 @@ mod tests {
         assert_eq!(list(Some(&yaml("{by: x}"))).len(), 1);
         assert_eq!(list(Some(&yaml("[a, b]"))).len(), 2);
         assert!(list(Some(&yaml("null"))).is_empty());
+    }
+
+    #[test]
+    fn displays_values_on_one_line() {
+        assert_eq!(display(&yaml("[a, 1, {by: x}]")), "[a, 1, {by: x}]");
+        assert_eq!(display(&yaml("null")), "null");
+        assert_eq!(display(&yaml("0.10")), "0.1");
     }
 
     #[test]

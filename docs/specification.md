@@ -203,23 +203,47 @@ Every `relationships.<kind>` entry `okf-rs` writes also carries edge-level prove
 
 Validate that a generated (or hand-edited) bundle is a conformant OKF bundle before it is committed, published, or consumed by an agent.
 
-`okf-rs validate` checks:
+`okf-rs validate` applies the rules of OKF v0.3, as pinned in [`okf-spec/`](okf-spec/), and nothing from v0.2. It does not check the declared `okf_version` yet: that comes with the generator's switch to v0.3 ([`migration-okf-03.md`](migration-okf-03.md), PR 3). Its checks fall into two classes ([`decisions.md`](decisions.md), D7):
 
-- The bundle has a root `index.md`
-- Every concept file has a valid YAML frontmatter block with the mandatory `type` field
-- Frontmatter values match expected types (e.g. `tags` is a list, `generated.at`/`verified[].at` are RFC 3339, `stale_after` is `YYYY-MM-DD`, `status` is `draft`/`stable`/`deprecated`)
-- The optional trust/provenance/lifecycle families (`generated`, `verified`, `sources`, `status`, `stale_after`), when present, match their v0.2 shape, and actor identities follow the `<producer>/<version>` / `human:<id>` / `process:<id>` convention (flagged as a warning, not an error, since it's producer guidance rather than a hard requirement)
-- A bundle-root `index.md`'s optional `okf_version` declaration is a well-formed `<major>.<minor>` string, and no other `index.md` carries frontmatter
-- No duplicate concept identity (same source symbol emitted twice)
-- Frontmatter `relationships` targets (`calls`, `called_by`, `imports`, `member_of`, ...) resolve to concepts that exist in the bundle (external targets exempted) — whether each target is written as a bare id or the current `{target, resolved_by, confidence}` mapping
-- A populated `confidence` that isn't `exact`/`semantic`, or an explicitly empty `resolved_by`, on a `relationships` entry is an error; a missing `resolved_by`/`confidence` isn't flagged, since it just falls back to the same default a bare-string entry gets
-- `calls`/`called_by` are symmetric bundle-wide: a `Calls` edge with no matching reverse `CalledBy` (or vice versa) is flagged as a warning — the only relationship pair this applies to, since it's the only one ever emitted as two sides of the same edge
-- Markdown links between concepts resolve to files that exist in the bundle (no dangling references), and a file linking to the same target more than once is flagged as redundant
-- Every concept is reachable from an `index.md` (no orphaned files)
+- **Conformance**: what the OKF spec requires of any bundle, whoever wrote it. These rules live in `okf-parser` (`bundle::conformance`) so that every reader applies the same ones. A bundle that follows the spec has no conformance error, so `validate --conformance` never fails on a valid OKF bundle.
+- **Quality**: what okf-rs expects of a bundle it can query well. A finding that means the bundle is broken is an error in a file okf-rs wrote and a warning in any other file, because a hand-written or third-party file isn't held to okf-rs's conventions. A file counts as okf-rs's when its `generated.by` is `okf-rs/<version>`. The root `index.md` and the per-kind `index.md` files also count when the root `index.md` names okf-rs as the generator.
+
+`--conformance` and `--quality` run one class each, and `--all` (the default) runs both. Each finding is printed with its severity and class, as in `error[conformance]: <file>: <message>` or `warning[quality]: <file>: <message>`. The command fails when it reports any error, and when the path it is given isn't a directory or holds no `.md` file. With `--ci`, it also fails on an orphaned concept and on a missing root `index.md`. Both are quality findings, so `--ci` can't be combined with `--conformance`.
+
+Conformance errors (§11.1):
+
+- A frontmatter block that isn't UTF-8 text. A `.md` file without frontmatter that isn't UTF-8 is only a warning: it isn't a concept (§3.2)
+- A frontmatter block that isn't closed, isn't valid YAML, has a duplicate key, or isn't a mapping (§4)
+- Frontmatter on an `index.md` below the bundle root (§8) or on any `log.md` (§9)
+- A `##` heading in a `log.md` that isn't a `YYYY-MM-DD` date (§9)
+
+Conformance warnings, for values the spec tells a consumer to ignore or read in a reduced way (§11.2):
+
+- A `.md` file with no frontmatter or no string `type`, which isn't a concept (§3.2)
+- A `tags` item that isn't a string
+- A `generated` that isn't a mapping or has no `by`, and an actor that is neither `<producer>/<version>` nor `<scheme>:<id>` (§7)
+- A timestamp that is neither a `YYYY-MM-DD` date nor an RFC 3339 date-time (§5)
+- A `verified` entry without `by` or `at`, which doesn't count toward trust (§5.2)
+- An unknown `status`, a `superseded_by` that isn't one path to an existing concept or appears without `status: deprecated`, and a malformed `stale_after` (§5.4, §5.5)
+- A `sources` entry without `resource` (§5.1), a `usage_count` that isn't a non-negative integer, and a `usage_window` without `from` and `to`
+- An Attested Computation (§10) without `runtime` or `attester`, with a `parameters` entry that has no `name` or `type`, or with no computation: neither a `computation` path that resolves nor a fenced code block in a `Computation` section
+- Root `index.md` metadata (§8.1): an `okf_version` that isn't a quoted `<major>.<minor>` string, a `title` or `description` that isn't a string, and a `license` that isn't a string or looks like a path that doesn't resolve
+- `log.md` dates that aren't newest first (§9)
+
+Quality checks:
+
+- The bundle has a root `index.md` (always a warning)
+- No two concepts have ids that differ only in case, which a case-insensitive file system can't hold
+- No two concepts okf-rs wrote come from the same `resource` (the same source symbol emitted twice). Modules and the symbols they contain are compared separately.
+- Frontmatter `relationships` targets (`calls`, `called_by`, `imports`, `member_of`, ...) resolve to concepts in the bundle (external targets exempted), whether each target is written as a bare id or as a `{target, resolved_by, confidence}` mapping
+- A `confidence` that isn't `exact`/`semantic`, or an explicitly empty `resolved_by`, on a `relationships` entry. A missing `resolved_by`/`confidence` isn't flagged, since it falls back to the same default a bare-string entry gets. A `resolver_version` without a resolver is always a warning.
+- `calls`/`called_by` are symmetric bundle-wide: a `Calls` edge with no matching reverse `CalledBy` (or the reverse) is always a warning. This is the only relationship pair checked, since it's the only one written as two sides of the same edge.
+- Markdown links (§6) resolve to files in the bundle. A link that leaves the bundle root is reported too, since a reader treats it as external and never follows it. A second link to the same Markdown file and anchor within one top-level section is redundant (always a warning). In a `log.md`, each `## YYYY-MM-DD` date is its own section. Links within a file (in-page anchors) and links to assets are never redundant.
+- Every concept is reachable from the root `index.md` through links (an orphan is always a warning)
 
 `okf-rs graph isolated` complements this with a call-graph-level check: concepts with no `Calls`/`CalledBy` edge in either direction — a different notion of "orphan" than index-reachability, since it looks at whether a concept actually participates in the call graph rather than whether it's linked into the bundle's narrative. `okf-rs coverage` reports content-completeness metrics (description/tag coverage, call-graph participation), and `okf-rs graph stats` reports topology metrics (per-kind concept counts, relationship edge counts by kind, and connected components of the `Calls`/`CalledBy` graph) — both distinct from `validate`'s pass/fail checks.
 
-Validation is deterministic and fully offline, and is designed to run in CI (e.g. `okf-rs validate --ci`) to fail a pipeline on a broken bundle. "Stale" here means broken by `validate`'s own checks (e.g. a dangling relationship target left behind by hand-editing); it does *not* mean "out of sync with the current source tree" — `validate` never re-reads source, so a bundle can be perfectly valid by every check above and still not reflect what the project's source currently looks like. `okf-rs generate --check-fresh` is the check for that: it re-analyzes the project and diffs the result against the bundle already on disk, reporting exactly which files are stale (or that everything's up to date) without writing anything itself — the tool for a project that commits its bundle to git and wants CI to catch a contributor who changed source without regenerating.
+Validation is deterministic and fully offline, and is designed to run in CI (e.g. `okf-rs validate --ci`) to fail a pipeline on a broken bundle. Bundles from other producers can be checked with `okf-rs validate --conformance`, which holds them only to the spec. "Stale" here means broken by `validate`'s own checks (e.g. a dangling relationship target left behind by hand-editing); it does *not* mean "out of sync with the current source tree" — `validate` never re-reads source, so a bundle can be perfectly valid by every check above and still not reflect what the project's source currently looks like. `okf-rs generate --check-fresh` is the check for that: it re-analyzes the project and diffs the result against the bundle already on disk, reporting exactly which files are stale (or that everything's up to date) without writing anything itself — the tool for a project that commits its bundle to git and wants CI to catch a contributor who changed source without regenerating.
 
 **Caveat: this determinism guarantee covers `validate` itself and the default, tree-sitter-only `generate` path — not a bundle produced with `generate --lsp`.** `--lsp` resolves ambiguous calls by querying a real language server (`rust-analyzer`, `pyright-langserver`, ...), whose answer can depend on that server's index state in the environment it ran in, not on source text alone. A bundle generated with `--lsp` on one machine and regenerated with `generate --no-cache` on a different (e.g. colder) CI runner can legitimately disagree on some `Calls` edges with no underlying source change — and `validate --ci` cannot yet distinguish that from a real regression (see [`ROADMAP.md`'s Phase 2 known limitations](../ROADMAP.md#phase-2--depth--integration-) for the concrete scenario, and the "Strengthen deterministic-build guarantees" item in the [AI-native platform maturity improvement plan](../ROADMAP.md#improvement-plan--ai-native-platform-maturity-community-feedback) for `generate --check-determinism`, the tool now shipped to actually check for this within one environment). Edge provenance (also shipped — see the "Record edge provenance" item in that same plan) records which resolver produced each edge, so a future diff could in principle tell "the edge set changed" apart from "the same edges are recorded, with a different resolver" — but that distinction isn't wired into `validate --ci`/`diff` yet; today's tooling still reports any content difference, including a `resolved_by` change alone, as one undifferentiated mismatch. Until it is, generate the bundle CI validates with the same `--lsp`/no-`--lsp` flags, in the same kind of environment, every time.
 

@@ -1,0 +1,3 @@
+# These files are copied byte for byte from upstream. git must never convert
+# their line endings (for example with core.autocrlf on Windows).
+* -text

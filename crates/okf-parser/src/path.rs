@@ -170,6 +170,50 @@ pub fn resolve(value: &str, from_file: &str, paths: &PathSet) -> Option<Resolved
     })
 }
 
+/// Percent-encodes the bundle-relative `path` for a link target, so that
+/// [`reference`] reads it back as the same path, and a Markdown reader
+/// sees one link destination (§6.1). `/` stays a separator. Spaces,
+/// control characters, `%`, `#`, `?`, backticks, brackets, parentheses,
+/// quotes, `<`, `>`, `\`, `^`, `{`, `|` and `}` are encoded, and so is a
+/// `:` before the first `/`, which would read as a URI scheme. Every other
+/// character, non-ASCII ones included, is kept as written.
+pub fn encode(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    let mut first_segment = true;
+    for c in path.chars() {
+        let escape = c.is_ascii_control()
+            || matches!(
+                c,
+                ' ' | '"'
+                    | '#'
+                    | '%'
+                    | '<'
+                    | '>'
+                    | '?'
+                    | '['
+                    | '\\'
+                    | ']'
+                    | '^'
+                    | '`'
+                    | '{'
+                    | '|'
+                    | '}'
+                    | '('
+                    | ')'
+            )
+            || (c == ':' && first_segment);
+        if escape {
+            encoded.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            encoded.push(c);
+        }
+        if c == '/' {
+            first_segment = false;
+        }
+    }
+    encoded
+}
+
 /// RFC 3986 `scheme ":"`: a letter, then letters, digits, `+`, `-` or `.`,
 /// then a colon, all before any `/`, `?` or `#`.
 fn has_scheme(value: &str) -> bool {
@@ -297,6 +341,37 @@ mod tests {
         // A `%` without two hex digits is kept.
         assert_eq!(resolved("100%.md"), missing("a/b/100%.md"));
         assert_eq!(resolved("%zz.md"), missing("a/b/%zz.md"));
+    }
+
+    #[test]
+    fn encoded_paths_read_back_as_themselves() {
+        let names = [
+            "functions/src/r#match.md",
+            "functions/src/my helper.md",
+            "functions/Spec/`returns true when empty`.md",
+            "functions/a/operator().md",
+            "functions/a/100%?[x]<y>{z}|\\^\".md",
+            "functions/a/ünïcode:name.md",
+            "a:b/c.md",
+        ];
+        for name in names {
+            let encoded = encode(name);
+            assert_eq!(
+                reference(&encoded, "index.md"),
+                Some(Reference::Path {
+                    path: name.to_string(),
+                    directory: false,
+                }),
+                "{encoded}"
+            );
+            // One Markdown link destination, with nothing a reader would
+            // cut it at.
+            let link = format!("[x]({encoded})");
+            assert_eq!(crate::markdown::links(&link)[0].target, encoded);
+        }
+        assert_eq!(encode("functions/src/lib.md"), "functions/src/lib.md");
+        assert_eq!(encode("a:b/c:d.md"), "a%3Ab/c:d.md");
+        assert_eq!(encode("my helper#1.md"), "my%20helper%231.md");
     }
 
     #[test]
