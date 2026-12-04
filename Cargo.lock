@@ -1119,7 +1119,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
- "walkdir",
 ]
 
 [[package]]
@@ -1163,10 +1162,8 @@ dependencies = [
  "anyhow",
  "okf-parser",
  "serde",
- "serde_yaml",
  "tantivy",
  "tempfile",
- "walkdir",
 ]
 
 [[package]]

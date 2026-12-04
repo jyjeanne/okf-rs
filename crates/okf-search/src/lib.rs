@@ -35,36 +35,19 @@ pub struct SearchHit<'a> {
 }
 
 impl SearchIndex {
-    /// Walks `bundle_dir` and indexes every concept file's frontmatter
-    /// (skipping `index.md` navigation pages, which carry no frontmatter).
+    /// Walks `bundle_dir` with the shared bundle walker and indexes the
+    /// frontmatter of every concept: each `.md` file that isn't a reserved
+    /// `index.md` or `log.md` and has a non-empty `type` (OKF v0.3 §3.2).
     pub fn build(bundle_dir: &Path) -> Result<Self> {
         let mut entries = Vec::new();
-        for entry in walkdir::WalkDir::new(bundle_dir) {
-            let entry = entry.context("failed to walk bundle directory")?;
-            if !entry.file_type().is_file() {
+        for file in okf_parser::bundle::walk(bundle_dir)? {
+            if !okf_parser::is_concept_file(&file.path) {
                 continue;
             }
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            if path.file_name().and_then(|n| n.to_str()) == Some("index.md") {
-                continue;
-            }
-            let relative = path
-                .strip_prefix(bundle_dir)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let id = relative
-                .strip_suffix(".md")
-                .unwrap_or(&relative)
-                .to_string();
-            // Normalize CRLF to LF, matching okf-validator, so a file
-            // edited on Windows still has its frontmatter recognized.
-            let content = fs::read_to_string(path)
-                .with_context(|| format!("failed to read {relative}"))?
-                .replace("\r\n", "\n");
+            let relative = &file.relative;
+            let id = relative.strip_suffix(".md").unwrap_or(relative).to_string();
+            let content = fs::read_to_string(&file.path)
+                .with_context(|| format!("failed to read {relative}"))?;
             if let Some(entry) = parse_entry(id, &content) {
                 entries.push(entry);
             }
@@ -128,27 +111,13 @@ fn score(entry: &SearchEntry, query: &str) -> Option<u32> {
 }
 
 fn parse_entry(id: String, content: &str) -> Option<SearchEntry> {
-    let rest = content.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    let yaml = &rest[..end];
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
-    let mapping = value.as_mapping()?;
+    let (mapping, _) = okf_parser::frontmatter::read(content)?;
 
-    let concept_type = mapping.get("type")?.as_str()?.to_string();
-    let title = mapping
-        .get("title")
-        .and_then(|v| v.as_str())
+    let concept_type = okf_parser::bundle::concept_type(&mapping)?.to_string();
+    let title = okf_parser::values::string(mapping.get("title"))
         .map(str::to_string)
         .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(&id).to_string());
-    let tags = mapping
-        .get("tags")
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let tags = okf_parser::values::tags(mapping.get("tags"));
 
     Some(SearchEntry {
         id,
@@ -206,5 +175,32 @@ mod tests {
         assert_eq!(index.search("security").len(), 1);
         assert_eq!(index.search("function").len(), 1);
         assert!(index.search("nonexistent").is_empty());
+    }
+
+    #[test]
+    fn indexes_only_concepts_as_okf_0_3_defines_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let concept = "---\ntype: Rust Function\ntitle: verify\n---\n";
+        write(dir.path(), "index.md", concept);
+        write(dir.path(), "functions/log.md", concept);
+        write(dir.path(), ".drafts/verify.md", concept);
+        write(dir.path(), "README.md", "# Readme\n");
+        write(dir.path(), "empty-type.md", "---\ntype: \"\"\n---\n");
+        write(
+            dir.path(),
+            "notes/design.md",
+            "---\r\ntype: Design Note\r\ntags: config, parsing\r\n---\r\nbody\r\n",
+        );
+
+        let index = SearchIndex::build(dir.path()).unwrap();
+        assert_eq!(index.len(), 1);
+        let hits = index.search("config, parsing");
+        assert_eq!(hits.len(), 1);
+        let entry = hits[0].entry;
+        assert_eq!(entry.id, "notes/design");
+        assert_eq!(entry.title, "design");
+        assert_eq!(entry.concept_type, "Design Note");
+        // A scalar `tags` value is one tag, never split at commas (§11.2).
+        assert_eq!(entry.tags, ["config, parsing"]);
     }
 }

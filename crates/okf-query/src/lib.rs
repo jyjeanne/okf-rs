@@ -1238,6 +1238,7 @@ mod tests {
             },
             is_public: false,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }

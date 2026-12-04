@@ -8,9 +8,7 @@ description = "Basic bundle search for okf-rs"
 
 [dependencies]
 anyhow.workspace = true
-serde_yaml.workspace = true
 serde.workspace = true
-walkdir.workspace = true
 okf-parser.workspace = true
 tantivy = "0.22"
 

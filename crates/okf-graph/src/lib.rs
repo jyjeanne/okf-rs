@@ -41,6 +41,7 @@
 //! #         tags: Vec::new(),
 //! #         is_public: true,
 //! #         generated_at: None,
+//! #         lifecycle: Default::default(),
 //! #         relationships: Vec::new(),
 //! #     }
 //! # }
@@ -551,6 +552,7 @@ mod tests {
             tags: Vec::new(),
             is_public,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }

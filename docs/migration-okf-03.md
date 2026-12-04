@@ -449,6 +449,14 @@ Changes to existing code:
   - unit tests for `declared` and `producer_version`;
   - round trips of the standard v0.3 fields, using hand-written fixtures.
 
+**Status (2026-12-04):** implemented on branch `okf-03/pr1-parsing-model`. `generate` writes byte-identical output to okf-rs 0.8.0 on this repository, and `search`, `graph`, `explore`, `coverage` and `validate` print the same results. Choices made during implementation:
+
+- `Lifecycle` also holds `generated` (`by`, and `at` as written), because the trust tier needs to tell an absent `generated.at` from a malformed one. `generated` without `by` is ignored (§11.2).
+- A malformed `generated.at` makes no event current. §5.3 doesn't cover it, and no event can be shown to be later than the content.
+- `path::resolve` decodes `%2F` as a separator and `%2E%2E` as `..`, so no spelling of a value can reach outside the root.
+- `read_bundle` no longer reads the v0.1 `timestamp` key (D11).
+- Behavior changes for bundles that don't follow what okf-rs writes: `read_bundle`, `okf-search` and the `okf-mcp` fingerprint now skip dot files and dot directories and `log.md`, read a scalar `tags` as one tag, and treat an empty `title` or `description` as absent.
+
 ### PR 2 — Validator: v0.3 rules only, and the conformance/quality split (D7)
 
 | Check | Today | After |

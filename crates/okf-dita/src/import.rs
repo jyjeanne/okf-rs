@@ -129,6 +129,7 @@ fn import_file(path: &Path, relative: &str) -> Result<Concept> {
         tags: Vec::new(),
         is_public: true,
         generated_at: None,
+        lifecycle: Default::default(),
         relationships: Vec::new(),
     })
 }

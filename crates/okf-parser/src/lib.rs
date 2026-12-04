@@ -7,8 +7,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
-mod bundle;
-pub use bundle::{is_concept_file, read_bundle};
+pub mod bundle;
+pub mod frontmatter;
+pub mod lifecycle;
+pub mod path;
+pub mod timestamp;
+pub mod values;
+pub mod version;
+
+pub use bundle::{is_concept_file, read_bundle, RootMetadata};
+pub use lifecycle::{Lifecycle, Status, TrustTier};
 
 /// A programming language recognized by okf-rs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -452,6 +460,13 @@ pub struct Concept {
     /// would make the bundle non-reproducible for identical source,
     /// violating the project's determinism principle.
     pub generated_at: Option<DateTime<Utc>>,
+    /// The concept's trust and lifecycle keys (`generated`, `verified`,
+    /// `status`, `superseded_by`, `stale_after`), as [`read_bundle`] reads
+    /// them from a bundle. People and other tools manage these keys, not
+    /// okf-rs, so extractors leave this empty. Not serialized: the analysis
+    /// cache and JSON outputs don't carry it.
+    #[serde(skip)]
+    pub lifecycle: Lifecycle,
     pub relationships: Vec<Relationship>,
 }
 
@@ -594,6 +609,7 @@ mod disambiguate_tests {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }
