@@ -455,6 +455,7 @@ Changes to existing code:
 - A malformed `generated.at` makes no event current. §5.3 doesn't cover it, and no event can be shown to be later than the content.
 - `path::resolve` decodes `%2F` as a separator and `%2E%2E` as `..`, so no spelling of a value can reach outside the root.
 - `read_bundle` no longer reads the v0.1 `timestamp` key (D11).
+- `log.md` is reserved at every level (§3.1), like `index.md`. A concept named `log` is now written to `log-2.md` instead of `log.md`, the same way a concept named `index` already was. This is the one change to generated output; it doesn't affect this repository.
 - Behavior changes for bundles that don't follow what okf-rs writes: `read_bundle`, `okf-search` and the `okf-mcp` fingerprint now skip dot files and dot directories and `log.md`, read a scalar `tags` as one tag, and treat an empty `title` or `description` as absent.
 
 ### PR 2 — Validator: v0.3 rules only, and the conformance/quality split (D7)
