@@ -1,32 +1,41 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 <!-- okf-rs:begin -->
 @AGENTS.md
 <!-- okf-rs:end -->
 
+`okf-rs init` rewrites only the lines between the `okf-rs:begin`/`okf-rs:end` markers here, in `AGENTS.md`, and in `.github/copilot-instructions.md`. Keep hand-written content outside the markers. The generated section comes from `crates/okf-generator/src/agents.rs`.
+
 ## Commands
 
-Rust workspace (edition per `Cargo.toml`); the binary is `okf-rs` (crate `okf-cli`).
+Rust 2021 workspace on the stable toolchain (there is no `rust-toolchain` file). It builds two binaries: `okf-rs` (crate `okf-cli`) and `okf-mcp` (crate `okf-mcp`).
 
 - Build: `cargo build --workspace --locked` (CI always uses `--locked`; `Cargo.lock` is committed)
 - Release binary: `cargo build --release` → `target/release/okf-rs`
-- Test all: `cargo test --workspace --locked`
+- Test all: `cargo test --workspace --locked` (CI runs it on Linux, macOS, and Windows)
 - Single test: `cargo test -p <crate> <name_filter>`, e.g. `cargo test -p okf-graph cycle`
-- Integration tests (CLI end-to-end): `cargo test -p okf-cli --test e2e`
+- Integration tests (CLI end-to-end): `cargo test -p okf-cli --test e2e`. These run the built `okf-rs` binary against fixtures in `tests/fixtures/`. The `--lsp` cases are skipped without a message when no working `rust-analyzer` is on `PATH`, so install it (`rustup component add rust-analyzer`) to exercise them.
 - Lint + format (required before a PR; clippy runs only on the Linux CI job): `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`
 - Security: `cargo audit` (CI job; ignores are listed in `.cargo/audit.toml` with reasons)
 
 `knowledge/` and `.okf-cache.json` are generated and gitignored. Run `cargo run -p okf-cli -- generate` (or `okf-rs generate`) before using `search`, `graph`, or `validate`, and again after source changes.
 
+Releases are cut by running the manual `prepare-release.yml` workflow, which bumps the workspace version and pushes a `vX.Y.Z` tag. The tag triggers `release.yml`.
+
 ## Architecture
 
 `okf-rs` turns source code into an OKF bundle (markdown + YAML frontmatter) and exposes it for querying. The pipeline runs in one direction; the read-side tools never re-analyze source.
 
-1. **Extraction**: `okf-tree-sitter` (per-language grammars) and optional `okf-lsp` (`--lsp` disambiguation) emit symbols and call sites through the shared `okf-parser` abstraction.
-2. **Analysis**: `okf-analyzer` orchestrates parsing and produces the language-agnostic semantic model. It keeps a content-hash cache (`cache.rs`) that backs `.okf-cache.json`.
-3. **Graph**: `okf-graph` builds the call graph and does cycle, path, and reachability queries. `okf-arch` adds ownership, features, and patterns on top of it.
-4. **Output**: `okf-generator` writes the bundle to `knowledge/` and the agent entry files (`okf-rs init`). `okf-validator` checks conformance. `okf-docs` and `okf-dita` render or import other formats.
-5. **Read side**: `okf-search`, `okf-query`, and `okf-enrich` (semantic search, LLM descriptions) read the bundle from disk. `okf-mcp` serves the same queries over stdio, and `okf-watch` reruns generation on file changes.
-6. **Entry point**: `okf-cli` (binary `okf-rs`) wires these together. `okf-core` holds shared config (`okf.toml`) and git helpers.
+1. **Scanning**: `okf-core` discovers files (respecting `.gitignore`) and detects their language. It also holds `okf.toml` config and the git helpers used by `diff`, `impact`, and `review`.
+2. **Extraction**: `okf-tree-sitter` has one module per language (Rust, Python, TypeScript/JavaScript, Go, Java, C#, PHP, Kotlin, Swift, C++). Each module returns a file's concepts and raw call candidates as `okf-parser` types. `okf-parser` is the shared `Concept`/relationship model, and its `read_bundle` loads a bundle back from disk.
+3. **Analysis**: `okf-analyzer` resolves call candidates project-wide into `Calls`/`CalledBy` edges. Rust receiver typing is in `receiver.rs`, and `--lsp` disambiguation goes through `okf-lsp` (`lsp.rs`). It also keeps the content-hash cache (`cache.rs`) behind `.okf-cache.json`.
+4. **Graph**: `okf-graph` holds the call graph and answers cycle, path, reachability, and API-surface queries. `okf-arch` adds layers, domains, patterns, and features on top of the package dependency graph.
+5. **Output**: `okf-generator` writes the bundle to `knowledge/` and the agent entry files. `okf-docs` renders HTML, Markdown, PDF, GraphML, and Obsidian output. Both share traversal helpers from `okf-render`. `okf-validator` checks conformance, and `okf-dita` exports to DITA or imports a DITA corpus.
+6. **Read side**: `okf-query` is the one query layer that both `okf-cli` and `okf-mcp` call, built on `okf-search` and `okf-graph`. Add new queries there, not in one front end, so the CLI and MCP results stay identical. `okf-enrich` adds optional LLM descriptions and embedding search through any OpenAI-compatible endpoint. `okf-watch` reruns generation on file changes.
+7. **Entry points**: `okf-cli` (binary `okf-rs`, all in `src/main.rs`) wires these together. `okf-mcp` serves the same queries over stdio.
 
-The bundle on disk is the contract between the write side (`generate`) and the read side (`search`, `graph`, `validate`, `mcp`). Changes to one side should be checked against the other, and the e2e tests in `crates/okf-cli/tests/e2e.rs` cover that path.
+The bundle on disk is the contract between the write side (`generate`) and the read side (`search`, `graph`, `validate`, `mcp`). Changes to one side should be checked against the other, and the e2e tests in `crates/okf-cli/tests/e2e.rs` cover that path. Generation must be deterministic: the same source has to give byte-identical output whether or not the cache is used. `okf-rs generate --check-determinism` tests this.
 
-Design context: `docs/specification.md` (crate responsibilities), `ROADMAP.md`, and `docs/improvement-plan*.md`. `okf-server` is planned but not built.
+Design context: `docs/specification.md` (crate responsibilities), `docs/OKF_Agent_Integration_Spec_EN_v1.md` (the `plan-change` and versioned JSON output contracts used by agents), `ROADMAP.md`, and `docs/improvement-plan*.md`. `okf-server` is planned but not built.

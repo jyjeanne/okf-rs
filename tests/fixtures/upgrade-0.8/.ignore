@@ -1,0 +1,5 @@
+# Keeps the fixture's Rust sources out of okf-rs's own scan of this repository
+# (`okf-rs generate` honors `.ignore` files). Tests copy project-a/ or
+# project-b/ to a temporary directory before scanning them, so this file
+# doesn't apply there.
+*

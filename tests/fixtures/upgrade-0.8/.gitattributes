@@ -1,0 +1,5 @@
+# The upgrade tests compare these files byte for byte, so git must never
+# convert their line endings (for example with core.autocrlf on Windows).
+* -text
+# The generation script runs under bash, which needs LF.
+*.sh text eol=lf

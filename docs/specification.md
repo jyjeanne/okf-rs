@@ -34,6 +34,22 @@ Key characteristics of the OKF standard that "okf-rs" targets:
 
 "okf-rs" applies this specification to source code: instead of documenting datasets and tables, it extracts packages, modules, types, functions, and their relationships from a codebase and emits them as a conformant OKF bundle. The spec also defines an `Attested Computation` concept type for sanctioned, verifiably-executed computations (BigQuery/dbt/Python queries and the like) — outside what static code extraction produces, so `okf-rs` doesn't generate it, but `okf-rs validate` recognizes and checks one if a bundle is hand-edited to include it.
 
+### Specification baseline
+
+okf-rs 0.8 implements OKF v0.2. [`docs/migration-okf-03.md`](migration-okf-03.md) plans the move to OKF v0.3, which becomes the only supported version in okf-rs 0.9. The v0.3 text that work implements is pinned below, and an unmodified copy is kept in [`docs/okf-spec/SPEC-v0.3.md`](okf-spec/SPEC-v0.3.md):
+
+```yaml
+okf_specification:
+  version: "0.3"
+  repository: "open-knowledge-format/open-knowledge-format"
+  path: "SPEC.md"
+  commit: "527e81aff55992be21507e97004286789126f88c"
+```
+
+This block is project metadata, not an OKF field. Section numbers (§n) in okf-rs documentation refer to this text. okf-rs doesn't follow upstream `main`: moving to a newer commit is a deliberate change to this block and to the snapshot.
+
+The historical v0.2 reference is [`okf/SPEC.md` in `GoogleCloudPlatform/knowledge-catalog` at `3fcbb9f`](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/3fcbb9f/okf/SPEC.md), the text okf-rs 0.8 and earlier were built against.
+
 ---
 
 ## Goals
