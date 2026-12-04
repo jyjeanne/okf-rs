@@ -7,7 +7,7 @@
 | Repository | [`open-knowledge-format/open-knowledge-format`](https://github.com/open-knowledge-format/open-knowledge-format) |
 | File | `SPEC.md` |
 | Commit | `527e81aff55992be21507e97004286789126f88c` (2026-11-18, the latest commit to touch `SPEC.md` when it was pinned on 2026-12-04) |
-| SHA-256 of `SPEC-v0.3.md` | `ea695a16e6ec6ad07e78061ea4bd802d39b8de79caa9b7626d89981b19c2eb36` |
+| SHA-256 of `SPEC-v0.3.md` | `a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1` |
 | License | Apache License 2.0, copied unmodified as [`LICENSE.md`](LICENSE.md) |
 
 The pinned commit is also recorded in the `okf_specification` block of [`docs/specification.md`](../specification.md). okf-rs doesn't follow upstream `main`. Moving to a newer commit is a deliberate change to both this snapshot and that block.
