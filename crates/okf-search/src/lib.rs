@@ -39,6 +39,10 @@ impl SearchIndex {
     /// frontmatter of every concept: each `.md` file that isn't a reserved
     /// `index.md` or `log.md` and has a non-empty `type` (OKF v0.3 §3.2).
     pub fn build(bundle_dir: &Path) -> Result<Self> {
+        // Same version rule as `read_bundle` (D11).
+        if let Some(warning) = okf_parser::version::require_v03(bundle_dir)? {
+            okf_parser::version::warn_once(bundle_dir, &warning);
+        }
         let mut entries = Vec::new();
         for file in okf_parser::bundle::walk(bundle_dir)? {
             if !okf_parser::is_concept_file(&file.path) {
@@ -181,7 +185,13 @@ mod tests {
     fn indexes_only_concepts_as_okf_0_3_defines_them() {
         let dir = tempfile::tempdir().unwrap();
         let concept = "---\ntype: Rust Function\ntitle: verify\n---\n";
-        write(dir.path(), "index.md", concept);
+        // Declared, so the frontmatter in the reserved files below, which
+        // OKF 0.3 doesn't allow, doesn't stop the read (D11).
+        write(
+            dir.path(),
+            "index.md",
+            "---\nokf_version: \"0.3\"\ntype: Rust Function\ntitle: verify\n---\n",
+        );
         write(dir.path(), "functions/log.md", concept);
         write(dir.path(), ".drafts/verify.md", concept);
         write(dir.path(), "README.md", "# Readme\n");

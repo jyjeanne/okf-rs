@@ -293,17 +293,17 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L1-L4\nrelationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L1-L4\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/auth/decode_jwt.md",
-            "---\ntype: Rust Function\ntitle: decode_jwt\nresource: src/auth.rs#L6-L9\nrelationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: decode_jwt\nx-okf-rs-source: src/auth.rs#L6-L9\nx-okf-rs-relationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/db/connect.md",
-            "---\ntype: Rust Function\ntitle: connect\nresource: src/db.rs#L1-L3\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: connect\nx-okf-rs-source: src/db.rs#L1-L3\n---\n\nbody\n",
         );
         dir
     }

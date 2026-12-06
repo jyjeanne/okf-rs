@@ -1,8 +1,8 @@
 ---
 type: Rust Function
 title: process
-resource: src/pipeline.rs#L8
-relationships:
+x-okf-rs-source: src/pipeline.rs#L8
+x-okf-rs-relationships:
   calls:
     - target: functions/pipeline/validate
       resolved_by: tree-sitter

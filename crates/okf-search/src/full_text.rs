@@ -228,7 +228,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L1\n---\n\nbody\n",
         );
 
         let index = FullTextIndex::build(dir.path()).unwrap();
@@ -244,7 +244,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L1\n---\n\nbody\n",
         );
         let concepts = okf_parser::read_bundle(dir.path()).unwrap();
 
@@ -261,12 +261,12 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/token.md",
-            "---\ntype: Rust Function\ntitle: token\nresource: src/auth.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: token\nx-okf-rs-source: src/auth.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/auth/other.md",
-            "---\ntype: Rust Function\ntitle: other\ndescription: Reads a token from the request header.\nresource: src/auth.rs#L9\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: other\ndescription: Reads a token from the request header.\nx-okf-rs-source: src/auth.rs#L9\n---\n\nbody\n",
         );
 
         let index = FullTextIndex::build(dir.path()).unwrap();
@@ -282,7 +282,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/f.md",
-            "---\ntype: Rust Function\ntitle: f\ndescription: Parses and validates a JSON Web Token.\nresource: src/auth.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: f\ndescription: Parses and validates a JSON Web Token.\nx-okf-rs-source: src/auth.rs#L1\n---\n\nbody\n",
         );
 
         let index = FullTextIndex::build(dir.path()).unwrap();
@@ -297,7 +297,7 @@ mod tests {
         write(
             dir.path(),
             "functions/f.md",
-            "---\ntype: Rust Function\ntitle: f\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: f\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
         let index = FullTextIndex::build(dir.path()).unwrap();
         assert!(index.search("   ", 10).unwrap().is_empty());
@@ -309,7 +309,7 @@ mod tests {
         write(
             dir.path(),
             "functions/f.md",
-            "---\ntype: Rust Function\ntitle: f\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: f\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
         let index = FullTextIndex::build(dir.path()).unwrap();
         // Unbalanced quote and a bare colon are invalid Tantivy query
@@ -327,7 +327,7 @@ mod tests {
                 dir.path(),
                 &format!("functions/f{i}.md"),
                 &format!(
-                    "---\ntype: Rust Function\ntitle: f{i}\ndescription: token handler\nresource: src/lib.rs#L{i}\n---\n\nbody\n"
+                    "---\ntype: Rust Function\ntitle: f{i}\ndescription: token handler\nx-okf-rs-source: src/lib.rs#L{i}\n---\n\nbody\n"
                 ),
             );
         }

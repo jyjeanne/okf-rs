@@ -65,7 +65,9 @@ fn fingerprint(bundle: &Path) -> Fingerprint {
     let mut latest_mtime: Option<SystemTime> = None;
 
     for file in okf_parser::bundle::entries(bundle).filter_map(Result::ok) {
-        if !okf_parser::is_concept_file(&file.path) {
+        // The root `index.md` too: its `okf_version` decides whether the
+        // bundle can be read at all (D11).
+        if !okf_parser::is_concept_file(&file.path) && file.relative != "index.md" {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(&file.path) else {
@@ -88,6 +90,9 @@ fn fingerprint(bundle: &Path) -> Fingerprint {
 struct CachedBundle {
     fingerprint: Fingerprint,
     concepts: Arc<Vec<Concept>>,
+    /// The warning for a newer or malformed declared version, returned
+    /// with every tool result (D11).
+    version_warning: Option<String>,
     /// The full-text index of `concepts`, built on first use: building it
     /// was most of a `search_ranked` call's time on a large bundle. Dropped
     /// with the entry when the fingerprint changes.
@@ -134,6 +139,7 @@ impl BundleCache {
             }
         }
 
+        let version_warning = okf_parser::version::require_v03(bundle)?;
         let concepts = Arc::new(okf_parser::read_bundle(bundle)?);
         self.loads.fetch_add(1, Ordering::Relaxed);
         entries.insert(
@@ -141,10 +147,20 @@ impl BundleCache {
             CachedBundle {
                 fingerprint: fp,
                 concepts: Arc::clone(&concepts),
+                version_warning,
                 full_text: None,
             },
         );
         Ok(concepts)
+    }
+
+    /// The warning to return with a tool result for `bundle`: set when it
+    /// declares a newer or malformed OKF version (D11). `None` when the
+    /// bundle can't be loaded; the tool reports that error itself.
+    pub fn version_warning(&self, bundle: &Path) -> Option<String> {
+        self.get_or_load(bundle).ok()?;
+        let entries = self.entries.lock().unwrap();
+        entries.get(bundle)?.version_warning.clone()
     }
 
     /// The full-text (`search_ranked`) index of `bundle`'s current
@@ -209,7 +225,7 @@ mod tests {
         write(
             dir.path(),
             "functions/f.md",
-            "---\ntype: Rust Function\ntitle: f\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: f\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
         dir
     }
@@ -245,7 +261,7 @@ mod tests {
         write(
             dir.path(),
             "functions/g.md",
-            "---\ntype: Rust Function\ntitle: g\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: g\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
         let second = cache.get_or_load(dir.path()).unwrap();
         assert_eq!(second.len(), 2);
@@ -266,7 +282,7 @@ mod tests {
         write(
             dir.path(),
             "functions/f.md",
-            "---\ntype: Rust Function\ntitle: f\ndescription: now documented\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: f\ndescription: now documented\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
         let second = cache.get_or_load(dir.path()).unwrap();
         assert_eq!(second[0].description.as_deref(), Some("now documented"));
@@ -279,7 +295,7 @@ mod tests {
         write(
             dir.path(),
             "functions/g.md",
-            "---\ntype: Rust Function\ntitle: g\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: g\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
         let cache = BundleCache::new();
         let first = cache.get_or_load(dir.path()).unwrap();
@@ -313,7 +329,7 @@ mod tests {
         write(
             dir.path(),
             "functions/g.md",
-            "---\ntype: Rust Function\ntitle: g\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: g\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
         let index = cache.full_text_index(dir.path()).unwrap();
         assert_eq!(cache.full_text_builds_for_tests(), 2);

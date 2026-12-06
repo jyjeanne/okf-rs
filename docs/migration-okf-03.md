@@ -1,6 +1,6 @@
 # OKF v0.3 migration plan
 
-**Status:** Approved, ready for implementation (2026-12-04, rev 6)
+**Status:** Approved, ready for implementation (2026-12-07, rev 8)
 **Decisions:** recorded in [`docs/decisions.md`](decisions.md). The register is in §4.
 **Applies to:** okf-rs 0.8.0, whose bundles declare `okf_version: "0.2"`
 **Target:** OKF v0.3, the only format okf-rs 0.9.0 reads or writes. There is no backward compatibility with v0.2 (D11).
@@ -119,7 +119,7 @@ Unchanged: `okf-analyzer::diff` compares only signatures and relationships, so p
 | D8 | General-purpose consumption is Milestone B | GO |
 | D9 | The normative spec is `open-knowledge-format/open-knowledge-format` at a pinned commit. GCP `3fcbb9f` is the historical v0.2 baseline | GO |
 | D10 | No v0.2 output mode | GO |
-| D11 | No backward compatibility: v0.3 only. No `migrate` command, no v0.2 reader, no v0.2 path fallback, no dual key names. Commands that open a 0.2 bundle say to regenerate it. A bundle without a declared version is read as v0.3 only if it passes v0.3 conformance and contains no okf-rs 0.8 files | GO |
+| D11 | No backward compatibility: v0.3 only. No `migrate` command, no v0.2 reader, no v0.2 path fallback, no dual key names. Commands that open a 0.2 bundle say to regenerate it. A bundle without a declared version is read as v0.3 only if it passes v0.3 conformance and contains no okf-rs 0.8 files. A bundle that declares a newer version, or a malformed one, is read as v0.3, with a warning (§12) | GO |
 | D12 | Regeneration carries user-managed metadata over, from 0.2 bundles too. Every problem is found before anything is written, and an ambiguous value stops the run with a full diagnostic. A body edited by hand also stops the run (body guard). The new bundle is built in staging, checked, then swapped in. The 0.8 key list is temporary and is removed in 0.10 | GO |
 
 **How each PR passes without compatibility code.** No PR teaches okf-rs to read two formats. Instead, the switch is atomic. PR 3 does all of these in one change:
@@ -149,7 +149,7 @@ Who owns each key:
 | Key | Owner | On regeneration |
 |---|---|---|
 | `type`, `title`, `tags` | okf-rs | Rewritten from source |
-| `description` | Shared | Existing value kept. `--enrich` fills only a missing one. Extraction never produces one |
+| `description` | Shared | okf-rs owns a description it wrote while it matches `x-okf-rs-description-hash`: a newer one from the source (a DITA `shortdesc`) replaces it. A person's description is kept. `--enrich` fills only a missing one |
 | `generated.by`, `generated.at` | okf-rs | `by` = `okf-rs/<version>`, `at` per D5. Other keys inside `generated` are kept, with their comments |
 | `verified`, `stale_after`, `sources`, `usage_window` | People, processes | Kept |
 | `status`, `superseded_by` | Shared | Kept. okf-rs sets or clears them only on tombstones it marked with `x-okf-rs-retired` (D6) |
@@ -266,7 +266,12 @@ On the read side, tombstones are left out of the code model (`read_bundle`), and
 - okf-rs 0.9 reads and writes OKF 0.3 only. None of these exist: a `migrate` command, a v0.2 output mode, v0.2 parsing, the v0.2 root-relative path fallback, or readers that accept two key names.
 - One check in `okf-parser`, `version::require_v03`, decides whether a bundle can be read. Every place that opens a bundle calls it: `read_bundle`, the `okf-search` loader, `validate_bundle` and the `okf-mcp` cache. So `search`, `graph`, `explore`, `coverage`, `docs`, `diff-bundles`, `validate` and the MCP tools all give the same message. The rules:
   - Root `index.md` declares `okf_version: "0.3"`: read the bundle.
-  - Any other declared version: stop with the message in Appendix B.2. The CLI exits non-zero, and MCP returns a tool error with the same text. When the version is above 0.3, the message says to upgrade okf-rs.
+  - A declared version below 0.3: stop with the 0.2 message in Appendix B.2. The CLI exits non-zero, and MCP returns a tool error with the same text.
+  - A declared version above 0.3, or a value that isn't a `<major>.<minor>` version (`"v3"`, `"0.3.1"`): read the bundle with the v0.3 rules, and warn with the matching message in Appendix B.2 (decided 2026-12-06). §12 says a consumer that doesn't know the declared version SHOULD try best-effort consumption and SHOULD NOT refuse the bundle.
+    - The CLI prints the warning on stderr, then runs and exits as it would for a 0.3 bundle. MCP returns the warning with the tool's results.
+    - `validate` reports it as one conformance warning, so it never fails a run, `--ci` included. For a malformed value, that is the warning PR 2 already reports.
+    - Versions compare as numbers, major then minor, so `0.10` and `1.0` are above `0.3`.
+    - A bundle with okf-rs 0.8 files (see the next rule) still gets the 0.2 message, so an okf-rs 0.8 bundle whose root index was edited is never read as v0.3.
   - No root `index.md`, or no `okf_version` in it: read the bundle as v0.3 only if both of these hold:
     - **No okf-rs 0.8 files.** No concept file has `generated.by: okf-rs/<version>` with a version below 0.9. Otherwise, this is an okf-rs 0.8 bundle whose root index was removed or edited, and it gets the 0.2 message.
     - **The bundle passes the conformance rules (D7).** Otherwise, stop with a message that lists the first errors and points to `okf-rs validate --conformance`.
@@ -494,7 +499,7 @@ Changes to existing code:
 - A file counts as okf-rs's when `generated.by` is `okf-rs/<version>`. Index files have no `generated`, so the root and per-kind `index.md` count when the root `index.md` has `generator_name: okf-rs`. PR 3 moves this to the v0.3 key.
 - Duplicate `resource` values are compared only between concepts okf-rs wrote, because two hand-written concepts may describe the same resource. Duplicate ids are compared in every file.
 - A frontmatter block that is never closed is a conformance error, like one that doesn't parse.
-- A malformed root `okf_version` is a warning. Refusing a version is PR 3's `require_v03`.
+- A malformed root `okf_version` is a warning. Deciding which versions are read is PR 3's `require_v03`.
 - An Attested Computation with no computation (no `computation` path that resolves and no fenced block in a `Computation` section) is a warning. The table didn't list it, but §10.3 requires one or the other.
 - `--ci` fails on a missing root `index.md` as well as on orphans, since both are now warnings.
 - The `ActorFormat` issue kind is gone. Actor findings are conformance warnings, and `--ci` doesn't select them.
@@ -512,7 +517,7 @@ Changes to existing code:
 - **The switch**, in this one PR:
   - Set `OKF_SPEC_VERSION` to `"0.3"`. The generator writes the `x-okf-rs-*` names and no longer writes `resource`.
   - Every reader moves to the new names. Today that means code in `okf-parser`, `okf-search`, `okf-validator`, `okf-query`, `okf-mcp`, `okf-watch`, `okf-analyzer` and `okf-cli`.
-  - Build `version::require_v03` (D11), including the rule for bundles without a declared version. Call it from every place that opens a bundle, with the messages in Appendix B.2.
+  - Build `version::require_v03` (D11), including the rule for bundles without a declared version and the warnings for a newer or malformed one. Call it from every place that opens a bundle, with the messages in Appendix B.2.
 - Merge-based writing for concept files and the root index (D4).
 - D12:
   - recognizing okf-rs 0.8 files one by one, and the 0.8 key list;
@@ -537,6 +542,30 @@ Changes to existing code:
 - §6.5 passes.
 - The generated bundle passes `validate --all` with no errors and no warnings, including this repository's own `knowledge/`.
 - No reader accepts the 0.8 key names.
+
+**Status (2026-12-06):** implemented on branch `okf-03/pr3-generation`. The §6.3 cases are unit tests in `crates/okf-generator/src/lib.rs`. The §6.4 cases are in `crates/okf-cli/tests/upgrade.rs`, and the failure cases (U9–U11) run in debug builds only, like the fault hook. The §6.5 cases are in `crates/okf-parser/src/version.rs`, plus two MCP cases in `crates/okf-mcp/src/main.rs`. On this repository, one `generate` upgrades the okf-rs 0.8 bundle (1910 concepts), `validate --all` reports no issue, and `--check-determinism` (also with `SOURCE_DATE_EPOCH`) and `--check-fresh` pass. Choices made during implementation:
+
+- The workspace version is `0.9.0-dev`. A file must name okf-rs 0.9 or later in `generated.by`, or the next run takes it for an okf-rs 0.8 file. A pre-release suffix is ignored, so `0.9.0-dev` counts as 0.9.0. `prepare-release.yml` replaces the whole value, so it still bumps to `0.9.0`.
+- The fingerprint is computed in two steps. `okf-analyzer` sets `Concept::source_digest`, the digest of the concept's own source lines with whitespace collapsed, and the generator combines it with `type`, `title`, `description` and the signature. The digest is computed on every run from the text just read, also when the extraction comes from the cache, so `.okf-cache.json` needed no format change. The `description` in the fingerprint is the one the file ends up with.
+- A per-kind `index.md` has no frontmatter and so no body hash. It counts as okf-rs's only when it is exactly what okf-rs writes: its heading, then list items. An edited one stops the run as a file okf-rs didn't write, and so does a root `index.md` whose `x-okf-rs-generator` names another producer. A root that has only `okf_version` above the generated body, as okf-rs releases before reproducibility metadata wrote it, counts as an okf-rs 0.8 root.
+- In a bundle that declares a version above 0.3 or a malformed one, a concept file from okf-rs 0.8 makes readers refuse the bundle, as it does in a bundle without a declared version. A bundle that declares `"0.3"` is read even if it holds 0.8 files, as the D11 rules say.
+- A run that would change nothing (no file removed, every file byte for byte the same, with the same spelling of its path) touches nothing on disk: no staging and no swap. Modification times stay as they were, and an `okf-watch` rerun on an unrelated change costs no disk writes.
+- `generated.at` is written quoted, so YAML readers don't convert it to a timestamp type. Concept files now end with a newline.
+- An existing `description` that is empty counts as missing: a description from the source or from `--enrich` replaces it. Without one, the empty entry is kept as written.
+- Description ownership (D4, rev 8). `generate --dita` fills `description` from each topic's `shortdesc`, so keeping every existing description would freeze it after the first run. okf-rs records the hash of each description it writes in `x-okf-rs-description-hash`. While the description matches it, a newer one from the source replaces it, and without one it stays. A description equal to the source's counts as okf-rs's, which covers okf-rs 0.8 bundles. Any other description is a person's: kept, and the hash is dropped. An edited `shortdesc` moves `generated.at`, and `--check-fresh` reports it.
+- The D12 rule 4 check reads `superseded_by`, `computation`, `executor.resource`, `attester.resource` and each `sources[i].resource` (0-based) in okf-rs 0.8 concept files below the bundle root. A value starting with `/` and a URL are skipped, and so is a `resource` value with whitespace (a scope descriptor). `superseded_by` and `computation` are always paths. It stops the run only when the file-relative and root-relative readings name different paths.
+- `okf-watch` starts a new clock for each run (`ChangeClock::starting_now`), so each regeneration reads the current time at most once.
+- The bundle path that commands print is relative to the working directory when the bundle is under it. Before, Windows messages showed the canonical `\\?\C:\...` form.
+- `generate` holds a lock while it works: `.<name>.okf-rs-lock` next to the output, taken with `File::try_lock`, so the operating system releases it if the process dies. A second `generate` or `watch` on the same bundle stops at once. Before the swap, `generate` also checks that no entry of the bundle appeared, disappeared or changed size or modification time since it was read. A file an agent wrote meanwhile would otherwise be dropped.
+- The staging directory gets a marker file just before the swap, removed once the previous bundle is deleted. `recover` deletes a leftover previous bundle only when the output carries the marker. When the output was created again after a kill (a `git checkout`, another tool), it stops and asks which one to keep.
+- When the output is a symbolic link, its target is read even when the target is missing (`okf_parser::bundle::swap_target`), in `generate` and in the version check. So a kill between the two renames can be undone for a linked bundle too.
+- The output must be a directory okf-rs can rename. When it is a mount point, or on another file system than its parent, the error says so instead of suggesting that a program has a file open.
+- The merge keeps the comments above `generated` and on its key line, and keys that aren't strings (`2024: ...`). Comments of a key okf-rs owns go with that key. Any other merge that would drop a comment is refused as unmergeable, and a comment after a tab counts.
+- okf-rs 0.8 wrote a concept named `log` to `log.md`, which OKF 0.3 reserves; `disambiguate_ids` now names it `log-2`. When a kind folder still has the `log.md` okf-rs 0.8 wrote, the concept `log-<n>` takes its metadata from the 0.8 file before it (`log.md` for `log-2`, `log-2.md` for `log-3`), and `log.md` is not carried over.
+- A file whose path differs only in case from one okf-rs writes is a problem (`CaseConflict`) on a file system that tells them apart. Before, it was dropped without a word.
+- A merge commit names the files it changed from every parent (`git log -c`), so a file whose last change is a conflict resolution gets the merge's time, as `git log -1 -- <file>` reports.
+- `--check-fresh` names the user's bundle, not its scratch copy, in a problem report, and ignores symbolic links on both sides. `--enrich` after an interrupted swap reads the descriptions of the previous bundle, which `generate` then puts back.
+- Left for PR 4: an okf-rs 0.8 concept file outside the kind directories, which a person moved there, is copied unchanged, because only files in the kind directories are okf-rs's to remove. After the run the bundle declares `"0.3"` and is read, but that file keeps its 0.8 keys, and `--check-fresh` reports the bundle as an OKF 0.2 bundle until the file is moved back or deleted. PR 4's retirement rules decide what happens to it.
 
 ### PR 4 — Concept retirement (D6)
 
@@ -659,7 +688,10 @@ Every test starts from the PR 0 fixtures and runs okf-rs 0.9 on source state B. 
 |---|---|
 | `okf_version: "0.3"` | Read |
 | `okf_version: "0.2"` (the `v08-plain` fixture) | The 0.2 message, from every read command and from MCP |
-| `okf_version: "0.4"` | The "upgrade okf-rs" message |
+| `okf_version: "0.4"` | Read as v0.3. Every read command prints the newer-version warning on stderr and succeeds, MCP returns the warning with its results, and `validate --ci` reports it as a conformance warning and exits 0 |
+| `okf_version: "0.10"`, `okf_version: "1.0"` | The same as `"0.4"`: versions compare as numbers, not as text |
+| `okf_version: "v3"`, `okf_version: "0.3.1"` | Read as v0.3, with the malformed-version warning on stderr and in MCP results. `validate --ci` reports one conformance warning and exits 0 |
+| `v08-plain` with `okf_version` changed to `"0.4"` or `"v2"` | Rejected as an okf-rs 0.8 bundle |
 | No root `index.md`, conformant, no okf-rs 0.8 files | Read as v0.3: `search` returns its concepts |
 | A root `index.md` without `okf_version`, otherwise the same | Read as v0.3 |
 | No declared version and a conformance error (frontmatter in `log.md`, or a concept file whose frontmatter isn't a mapping) | Stop. The message lists the error and points to `validate --conformance` |
@@ -836,11 +868,18 @@ that people added (verified, status, descriptions, x- keys) is kept.
 See "Upgrading from okf-rs 0.8 or earlier" in the README.
 ```
 
-A bundle declaring a version above 0.3:
+A bundle declaring a version above 0.3. The command goes on after the warning (D11, §12):
 
 ```text
-error: {bundle} is an OKF {version} bundle. This version of okf-rs reads OKF 0.3 only.
-Upgrade okf-rs to read it.
+warning: {bundle} is an OKF {version} bundle. This version of okf-rs reads it as OKF 0.3,
+so fields or rules added after 0.3 may be missing or misread. Upgrade okf-rs to read it fully.
+```
+
+A bundle whose `okf_version` isn't a `<major>.<minor>` version. The command goes on after the warning (D11, §12):
+
+```text
+warning: {bundle} declares `okf_version: {version}`, which isn't an OKF version such as "0.3".
+This version of okf-rs reads it as OKF 0.3.
 ```
 
 A bundle without a declared version that isn't conformant:
@@ -937,6 +976,8 @@ again.
 
 ## Revision history
 
+- **2026-12-07, rev 8:** D4: a description okf-rs wrote, recorded by `x-okf-rs-description-hash`, follows the source until a person edits it. `generate --dita` fills descriptions from DITA `shortdesc`, so the rule that every existing description is kept would have frozen them. Updated the D4 table and the PR 3 status.
+- **2026-12-06, rev 7:** a bundle that declares a version above 0.3, or a value that isn't a `<major>.<minor>` version, is read as v0.3 with a warning instead of refused (D11, §12). A bundle with okf-rs 0.8 files is still rejected. Updated the D11 rules, PR 3, the declared-version tests (§6.5) and Appendix B.2.
 - **2026-12-04, rev 6:** added the body guard (D12 rule 8): `x-okf-rs-body-hash` and `--discard-body-edits`. Stored hashes, including the D5 fingerprint, use SHA-256 from the new `sha2` dependency. Rename detection stays in PR 4 for regular runs, as confirmed.
 - **2026-12-04, rev 5:** applied the review of rev 4.
   - D12 now finds every problem before writing. Its diagnostics are complete.

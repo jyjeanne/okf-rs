@@ -20,15 +20,16 @@
 //! `index.md` files count as okf-rs's when the root `index.md` names okf-rs
 //! as the generator.
 //!
-//! Where OKF 0.2 and 0.3 differ, the validator applies 0.3. It doesn't check
-//! the declared `okf_version` yet: the generator writes 0.2 until the switch
-//! to 0.3 (`docs/migration-okf-03.md`, PR 3).
+//! The validator applies OKF 0.3 only. A bundle that declares an older
+//! version, or holds files from okf-rs 0.8, is refused with the message that
+//! says to run `okf-rs generate` (`docs/decisions.md`, D11). A newer or
+//! malformed declared version is a conformance warning.
 
 use anyhow::{Context, Result};
 use okf_parser::bundle::{self, conformance, FileKind};
 use okf_parser::frontmatter::{self, Frontmatter};
 use okf_parser::path::{self, PathSet, Resolved};
-use okf_parser::{markdown, values, version, ConceptKind};
+use okf_parser::{keys, markdown, values, version, ConceptKind};
 use serde_yaml::Mapping;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -194,7 +195,7 @@ impl ScannedFile {
     fn relationships(&self) -> Option<&Mapping> {
         self.frontmatter
             .as_ref()?
-            .get("relationships")?
+            .get(keys::RELATIONSHIPS)?
             .as_mapping()
     }
 
@@ -210,6 +211,8 @@ pub fn validate_bundle(bundle_dir: &Path) -> Result<ValidationReport> {
 
 /// Runs the checks of `scope` against the bundle at `bundle_dir`.
 pub fn validate_bundle_with(bundle_dir: &Path, scope: Scope) -> Result<ValidationReport> {
+    // An interrupted `generate` leaves no bundle, so this comes first.
+    okf_parser::version::require_not_legacy(bundle_dir)?;
     if !bundle_dir.is_dir() {
         anyhow::bail!("{} is not a directory", bundle_dir.display());
     }
@@ -289,13 +292,13 @@ fn scan(files: Vec<(String, Vec<u8>)>) -> Vec<ScannedFile> {
         .collect();
 
     // The root index and the per-kind indexes carry no `generated`: they
-    // count as okf-rs's when the root names okf-rs as the generator. OKF 0.2
-    // key, which the generator writes until PR 3 moves it.
+    // count as okf-rs's when the root names okf-rs as the generator.
     let okf_rs_root = scanned.iter().any(|f| {
         f.kind == FileKind::RootIndex
             && f.frontmatter
                 .as_ref()
-                .and_then(|m| values::string(m.get("generator_name")))
+                .and_then(|m| values::present(m.get(keys::GENERATOR)))
+                .and_then(|generator| values::string(generator.get("name")))
                 == Some("okf-rs")
     });
     if okf_rs_root {
@@ -376,11 +379,10 @@ fn check_duplicate_ids(files: &[ScannedFile], report: &mut ValidationReport) {
 /// but a source symbol can just as easily be emitted twice under two
 /// *different* paths (e.g. a stale file left behind after a rename, or a
 /// hand-edited copy) — that's detected here by two okf-rs concept files
-/// sharing the same source location (`resource`, the key okf-rs 0.8 writes
-/// it under). Only files okf-rs wrote are compared: in OKF, `resource` is a
-/// URI that any number of concepts may describe.
+/// sharing the same source location (`x-okf-rs-source`). Only files
+/// okf-rs wrote are compared.
 ///
-/// A `Module` concept's `resource` is definitionally the whole file, so it
+/// A `Module` concept's source is definitionally the whole file, so it
 /// legitimately coincides with a member's location whenever that member is
 /// the file's only top-level item (a common shape: a file containing
 /// exactly one function/class/struct) — that's expected containment, not
@@ -397,7 +399,7 @@ fn check_duplicate_resources(files: &[ScannedFile], report: &mut ValidationRepor
         let Some(mapping) = &file.frontmatter else {
             continue;
         };
-        let Some(resource) = values::string(mapping.get("resource")) else {
+        let Some(resource) = values::string(mapping.get(keys::SOURCE)) else {
             continue;
         };
         let is_module = bundle::concept_type(mapping).is_some_and(|t| t.ends_with(" Module"));
@@ -421,7 +423,7 @@ fn check_duplicate_resources(files: &[ScannedFile], report: &mut ValidationRepor
                 IssueKind::Other,
                 path,
                 format!(
-                    "duplicate concept identity: `resource: {resource}` also appears in: {}",
+                    "duplicate concept identity: `x-okf-rs-source: {resource}` also appears in: {}",
                     others.join(", ")
                 ),
             );
@@ -440,7 +442,7 @@ fn relationship_target(value: &serde_yaml::Value) -> Option<&str> {
         .or_else(|| value.as_mapping()?.get("target")?.as_str())
 }
 
-/// A `relationships` target under the `external/` prefix names something
+/// An `x-okf-rs-relationships` target under the `external/` prefix names something
 /// outside the bundle by convention (e.g. a third-party import — see
 /// `okf-generator`'s external-target handling) and is never expected to
 /// resolve to a concept file, so it's exempt from this check.
@@ -448,7 +450,7 @@ fn is_external_target(target: &str) -> bool {
     target.starts_with("external/")
 }
 
-/// Every `relationships` entry in a concept's frontmatter (`calls`,
+/// Every `x-okf-rs-relationships` entry in a concept's frontmatter (`calls`,
 /// `called_by`, `imports`, `member_of`, ...) names another concept by id;
 /// this checks each one resolves to a real file in the bundle, the same
 /// way `check_links_and_collect` does for Markdown body links. Without
@@ -479,7 +481,7 @@ fn check_relationship_targets(
                     IssueKind::Other,
                     &file.relative,
                     format!(
-                        "`relationships.{kind}` references `{target}`, which doesn't exist in the bundle"
+                        "`x-okf-rs-relationships.{kind}` references `{target}`, which doesn't exist in the bundle"
                     ),
                 );
             }
@@ -487,9 +489,9 @@ fn check_relationship_targets(
     }
 }
 
-/// Validates a `relationships` entry's provenance/confidence/resolver-version
-/// metadata, where present. A bare-string entry (no metadata at all — any
-/// bundle written before this field existed) is always valid; nothing
+/// Validates an `x-okf-rs-relationships` entry's provenance/confidence/resolver-version
+/// metadata, where present. A bare-string entry (no metadata at all, such
+/// as a hand-edited entry kept simple) is always valid; nothing
 /// here requires the new shape. Checks a *populated but wrong* `confidence`
 /// (not one of `exact`/`semantic`), an explicitly *empty* `resolved_by`,
 /// and a `resolver_version` set without a real resolver name alongside it
@@ -521,7 +523,7 @@ fn check_relationship_provenance(files: &[ScannedFile], report: &mut ValidationR
                             IssueKind::Other,
                             &file.relative,
                             format!(
-                                "`relationships.{kind}` entry for `{target}` has an unrecognized `confidence: {confidence}` (expected `exact` or `semantic`)"
+                                "`x-okf-rs-relationships.{kind}` entry for `{target}` has an unrecognized `confidence: {confidence}` (expected `exact` or `semantic`)"
                             ),
                         );
                     }
@@ -533,7 +535,7 @@ fn check_relationship_provenance(files: &[ScannedFile], report: &mut ValidationR
                         Class::Quality,
                         IssueKind::Other,
                         &file.relative,
-                        format!("`relationships.{kind}` entry for `{target}` has an empty `resolved_by`"),
+                        format!("`x-okf-rs-relationships.{kind}` entry for `{target}` has an empty `resolved_by`"),
                     );
                 }
                 // A `resolver_version` only makes sense alongside a real
@@ -550,7 +552,7 @@ fn check_relationship_provenance(files: &[ScannedFile], report: &mut ValidationR
                         IssueKind::RelationshipProvenance,
                         &file.relative,
                         format!(
-                            "`relationships.{kind}` entry for `{target}` has a `resolver_version` but no real `resolved_by` (tree-sitter has no version to record)"
+                            "`x-okf-rs-relationships.{kind}` entry for `{target}` has a `resolver_version` but no real `resolved_by` (tree-sitter has no version to record)"
                         ),
                     );
                 }
@@ -644,7 +646,7 @@ fn check_symmetry_direction(
                 IssueKind::RelationshipSymmetry,
                 &target_path,
                 format!(
-                    "`{id}` lists `relationships.{forward_key}: {target}`, but `{target}` doesn't list `relationships.{reverse_key}: {id}` back"
+                    "`{id}` lists `x-okf-rs-relationships.{forward_key}: {target}`, but `{target}` doesn't list `x-okf-rs-relationships.{reverse_key}: {id}` back"
                 ),
             );
         }
@@ -817,7 +819,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -838,7 +840,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\ngenerated: { by: okf-rs/0.8.0 }\n---\n\n[gone](../functions/missing.md)\n",
+            "---\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\ngenerated: { by: okf-rs/0.9.0 }\n---\n\n[gone](../functions/missing.md)\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -940,7 +942,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -971,7 +973,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\r\ntype: Rust Function\r\ntitle: run\r\nresource: src/main.rs#L1\r\n---\r\n\r\nbody\r\n",
+            "---\r\ntype: Rust Function\r\ntitle: run\r\nx-okf-rs-source: src/main.rs#L1\r\n---\r\n\r\nbody\r\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -993,12 +995,12 @@ mod tests {
         write(
             dir.path(),
             "functions/verify_token.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: verify_token\nresource: src/auth/token.rs#L42\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth/token.rs#L42\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/verify_token_v2.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: verify_token\nresource: src/auth/token.rs#L42\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth/token.rs#L42\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1030,12 +1032,12 @@ mod tests {
         write(
             dir.path(),
             "modules/auth.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Module\ntitle: auth\nresource: src/auth.rs#L1-L3\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Module\ntitle: auth\nx-okf-rs-source: src/auth.rs#L1-L3\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L1-L3\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L1-L3\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1057,12 +1059,12 @@ mod tests {
         write(
             dir.path(),
             "modules/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Module\ntitle: a\nresource: src/lib.rs#L1-L3\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Module\ntitle: a\nx-okf-rs-source: src/lib.rs#L1-L3\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/b.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Module\ntitle: b\nresource: src/lib.rs#L1-L3\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Module\ntitle: b\nx-okf-rs-source: src/lib.rs#L1-L3\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1088,7 +1090,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1149,7 +1151,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\nrelationships:\n  calls:\n    - functions/missing\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/missing\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1166,7 +1168,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Module\ntitle: run\nresource: src/main.rs#L1\nrelationships:\n  imports:\n    - external/std-collections-hashmap\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Module\ntitle: run\nx-okf-rs-source: src/main.rs#L1\nx-okf-rs-relationships:\n  imports:\n    - external/std-collections-hashmap\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1184,12 +1186,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - target: functions/callee\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - target: functions/callee\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1207,12 +1209,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - target: functions/callee\n      confidence: probably\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - target: functions/callee\n      confidence: probably\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1230,12 +1232,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - target: functions/callee\n      resolved_by: \"\"\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - target: functions/callee\n      resolved_by: \"\"\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1253,12 +1255,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - target: functions/callee\n      resolved_by: rust-analyzer\n      confidence: semantic\n      resolver_version: 1.88.0\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - target: functions/callee\n      resolved_by: rust-analyzer\n      confidence: semantic\n      resolver_version: 1.88.0\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1280,12 +1282,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - target: functions/callee\n      resolved_by: tree-sitter\n      confidence: exact\n      resolver_version: 1.88.0\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - target: functions/callee\n      resolved_by: tree-sitter\n      confidence: exact\n      resolver_version: 1.88.0\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1305,12 +1307,12 @@ mod tests {
         write(
             dir.path(),
             "functions/callee.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: callee\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: callee\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L5\nrelationships:\n  calls:\n    - functions/callee\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - functions/callee\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1332,7 +1334,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1364,12 +1366,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\n---\n\n# Calls\n\n- [b](b.md)\n\n# Called by\n\n- [b](b.md)\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\n---\n\n# Calls\n\n- [b](b.md)\n\n# Called by\n\n- [b](b.md)\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\n---\n\n# Calls\n\n- [a](a.md)\n\n# Called by\n\n- [a](a.md)\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\n---\n\n# Calls\n\n- [a](a.md)\n\n# Called by\n\n- [a](a.md)\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1397,12 +1399,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\n---\n\n# Calls\n\n- [b](b.md)\n- [b again](b.md)\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\n---\n\n# Calls\n\n- [b](b.md)\n- [b again](b.md)\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1424,7 +1426,11 @@ mod tests {
             "functions/a.md",
             "---\ntype: Rust Function\n---\n\n# Calls\n\n- [b](b.md)\n\n## Sub\n\n- [b](b.md)\n\n# Called by\n\n- [b](b.md)\n",
         );
-        write(dir.path(), "functions/b.md", "---\ntype: Rust Function\n---\n");
+        write(
+            dir.path(),
+            "functions/b.md",
+            "---\ntype: Rust Function\n---\n",
+        );
 
         let report = validate_bundle(dir.path()).unwrap();
         let redundant: Vec<&str> = report
@@ -1502,12 +1508,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - functions/b\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/b\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\nrelationships:\n  called_by:\n    - functions/a\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\nx-okf-rs-relationships:\n  called_by:\n    - functions/a\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1537,12 +1543,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - functions/b\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/b\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1567,7 +1573,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - external/std-mem-swap\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - external/std-mem-swap\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1592,7 +1598,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\nstatus: stable\nstale_after: 2027-01-01\ngenerated: { by: okf-rs/0.1.0, at: 2026-07-30T00:00:00Z }\nverified: { by: \"human:ahormati\", at: 2026-07-30 }\nsources:\n  - resource: https://example.com/spec\n    author: \"team:docs\"\n    last_modified: 2026-01-01\n    usage_count: 5\nusage_window: { from: 2026-01-01, to: 2026-02-01 }\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\nstatus: stable\nstale_after: 2027-01-01\ngenerated: { by: okf-rs/0.1.0, at: 2026-07-30T00:00:00Z }\nverified: { by: \"human:ahormati\", at: 2026-07-30 }\nsources:\n  - resource: https://example.com/spec\n    author: \"team:docs\"\n    last_modified: 2026-01-01\n    usage_count: 5\nusage_window: { from: 2026-01-01, to: 2026-02-01 }\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1676,7 +1682,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1700,7 +1706,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1720,7 +1726,7 @@ mod tests {
         write(
             dir.path(),
             "functions/run.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\ntitle: run\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1825,12 +1831,12 @@ mod tests {
         write(
             dir.path(),
             "a.md",
-            "---\ntype: BigQuery Table\nresource: bigquery://project/dataset/orders\n---\n",
+            "---\ntype: BigQuery Table\nx-okf-rs-source: bigquery://project/dataset/orders\n---\n",
         );
         write(
             dir.path(),
             "b.md",
-            "---\ntype: Metric\nresource: bigquery://project/dataset/orders\n---\n",
+            "---\ntype: Metric\nx-okf-rs-source: bigquery://project/dataset/orders\n---\n",
         );
 
         let report = validate_bundle(dir.path()).unwrap();
@@ -1844,7 +1850,7 @@ mod tests {
         write(
             dir.path(),
             "a.md",
-            "---\ngenerated: { by: okf-rs/0.8.0 }\ntype: Rust Function\nstatus: nope\n---\n\n[gone](gone.md)\n",
+            "---\ngenerated: { by: okf-rs/0.9.0 }\ntype: Rust Function\nstatus: nope\n---\n\n[gone](gone.md)\n",
         );
         write(dir.path(), "log.md", "---\ntitle: x\n---\n");
 
@@ -1871,7 +1877,7 @@ mod tests {
         write(
             dir.path(),
             "index.md",
-            "---\nokf_version: \"0.2\"\ngenerator_name: \"okf-rs\"\n---\n\n- [Functions](functions/index.md)\n- [Notes](notes/index.md)\n",
+            "---\nokf_version: \"0.3\"\nx-okf-rs-generator:\n  name: okf-rs\n  version: 0.9.0\n---\n\n- [Functions](functions/index.md)\n- [Notes](notes/index.md)\n",
         );
         write(dir.path(), "functions/index.md", "- [gone](gone.md)\n");
         write(dir.path(), "notes/index.md", "- [gone](gone.md)\n");
@@ -1911,17 +1917,19 @@ mod tests {
         }
     }
 
-    /// okf-rs 0.8.0's output still validates cleanly. The hand-edited copy
-    /// has one warning: the hand-written note isn't linked from an index.
-    /// (0.8.0 also warned about its `team:` actors, which OKF 0.3 accepts.)
+    /// okf-rs 0.8.0's output is an OKF 0.2 bundle, which `validate`
+    /// refuses with the message that says to regenerate it (D11).
     #[test]
-    fn the_okf_rs_0_8_fixtures_validate() {
+    fn the_okf_rs_0_8_fixtures_are_refused() {
         let upgrade = fixtures().join("upgrade-0.8");
-        let plain = validate_bundle(&upgrade.join("v08-plain")).unwrap();
-        assert!(plain.issues.is_empty(), "{:#?}", plain.issues);
-        let edited = validate_bundle(&upgrade.join("v08-edited")).unwrap();
-        assert_eq!(edited.issues.len(), 1, "{:#?}", edited.issues);
-        assert_eq!(edited.issues[0].file, "notes/design.md");
-        assert_eq!(edited.issues[0].kind, IssueKind::Orphan);
+        for bundle in ["v08-plain", "v08-edited"] {
+            let error = validate_bundle(&upgrade.join(bundle))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("is an OKF 0.2 bundle. This version of okf-rs reads OKF 0.3 only."),
+                "{bundle}: {error}"
+            );
+        }
     }
 }

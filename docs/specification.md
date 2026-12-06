@@ -177,9 +177,19 @@ Each concept file contains a YAML frontmatter header plus a markdown body:
 type: Rust Function
 title: verify_token
 description: Validates a JWT and returns the decoded claims.
-resource: src/auth/token.rs#L42
-tags: [auth, security]
-generated: { by: okf-rs/0.1.0, at: 2026-07-28T10:00:00Z }
+tags:
+- auth
+generated:
+  by: okf-rs/0.9.0
+  at: "2026-07-28T10:00:00Z"
+x-okf-rs-source: src/auth/token.rs#L42-L58
+x-okf-rs-fingerprint: sha256:4c1f…
+x-okf-rs-body-hash: sha256:9a07…
+x-okf-rs-relationships:
+  calls:
+  - target: functions/decode_jwt
+    resolved_by: tree-sitter
+    confidence: exact
 ---
 
 # Signature
@@ -193,9 +203,47 @@ generated: { by: okf-rs/0.1.0, at: 2026-07-28T10:00:00Z }
 - [authenticate_request](../functions/authenticate_request.md)
 ```
 
-Only `type` is mandatory; `okf-rs` populates the remaining frontmatter fields (`title`, `description`, `resource`, `tags`, `generated.by`) and body sections (signature, relationships, documentation) from static analysis, and cross-links concepts using regular markdown links so the bundle forms a navigable graph. `generated.at` is populated when a deterministic source-control timestamp (e.g. the file's git commit date) is available; otherwise it's omitted, since `okf-rs` never stamps concepts with the wall-clock extraction time.
+Bundles follow OKF v0.3, pinned in [`okf-spec/`](okf-spec/), and the bundle-root `index.md` declares `okf_version: "0.3"` next to `x-okf-rs-generator` (`name`, `version` and, in a git repository, `source_revision`). Only `type` is mandatory. `okf-rs` fills `title`, `tags` and `generated.by` and the body sections (signature, relationships) from static analysis, and cross-links concepts using regular markdown links so the bundle forms a navigable graph. Code extraction never writes a `description`. `generate --dita` fills it from each topic's `shortdesc`, and `generate --enrich` fills a missing one.
 
-Every `relationships.<kind>` entry `okf-rs` writes also carries edge-level provenance and confidence — e.g. `{target: functions/decode_jwt, resolved_by: tree-sitter, confidence: exact}` instead of a bare target id. `resolved_by` names what produced the edge: `tree-sitter` for Tree-sitter's own unambiguous, project-wide name match, or the binary name of the language server that resolved it (`rust-analyzer`, `pyright-langserver`, ...) when `generate --lsp` disambiguated an otherwise-ambiguous call. `confidence` is `exact` (Tree-sitter, syntax-derived) or `semantic` (LSP-resolved) accordingly — the same distinction an earlier draft of this feature considered a separate `kind: syntax`/`kind: semantic` field for, folded into one field since `confidence` already carries it. `okf_parser::read_bundle` also accepts a bare target-id string in this position, so a bundle written before this field existed (or a hand-edited entry kept simple) stays fully valid without regenerating.
+Keys okf-rs adds use the `x-okf-rs-` prefix, which OKF reserves for extensions ([`decisions.md`](decisions.md), D2 and D3):
+
+- `x-okf-rs-source`: where the concept is defined, as `path#Lstart-Lend` relative to the project root. It isn't a path field (§6.2): it points into the source tree, not into the bundle.
+- `x-okf-rs-relationships`: target concept ids by relation kind (`calls`, `called_by`, `imports`, `implements`, `inherits`, `depends_on`, `member_of`).
+- `x-okf-rs-visibility: private`, only on concepts that aren't part of the public API.
+- `x-okf-rs-fingerprint`: `sha256` over the concept's `type`, `title`, `description`, signature and source text with whitespace collapsed. Line numbers and relationships are left out, so moving code or gaining a caller isn't a change.
+- `x-okf-rs-body-hash`: `sha256` over the body okf-rs wrote, with line endings converted to LF (see [Regenerating](#regenerating-an-existing-bundle)).
+- `x-okf-rs-description-hash`: `sha256` over the `description` okf-rs wrote, only while the description is still that one (see [Regenerating](#regenerating-an-existing-bundle)).
+
+`generated.at` is the time of the last meaningful change ([`decisions.md`](decisions.md), D5). When the fingerprint is unchanged, the existing `generated.at` is kept. Otherwise it is the committer date of the source file's last commit, if the file is tracked and has no uncommitted changes; else `SOURCE_DATE_EPOCH`, if set; else the current time, read once per run. So on a clean checkout `generate` never reads the clock, and its output is reproducible.
+
+Every `x-okf-rs-relationships.<kind>` entry `okf-rs` writes also carries edge-level provenance and confidence — e.g. `{target: functions/decode_jwt, resolved_by: tree-sitter, confidence: exact}` instead of a bare target id. `resolved_by` names what produced the edge: `tree-sitter` for Tree-sitter's own unambiguous, project-wide name match, or the binary name of the language server that resolved it (`rust-analyzer`, `pyright-langserver`, ...) when `generate --lsp` disambiguated an otherwise-ambiguous call. `confidence` is `exact` (Tree-sitter, syntax-derived) or `semantic` (LSP-resolved) accordingly — the same distinction an earlier draft of this feature considered a separate `kind: syntax`/`kind: semantic` field for, folded into one field since `confidence` already carries it. `okf_parser::read_bundle` also accepts a bare target-id string in this position, for a hand-edited entry kept simple.
+
+#### Regenerating an existing bundle
+
+`generate` merges into the files it finds instead of overwriting them ([`decisions.md`](decisions.md), D4 and D12). It reads them as plain frontmatter, so this works over any bundle, including one from okf-rs 0.8 (OKF 0.2).
+
+- okf-rs rewrites the keys it owns: `type`, `title`, `tags`, `generated.by`, `generated.at`, every `x-okf-rs-*` key and, in the root `index.md`, `okf_version`. It also rewrites the body.
+- `description` is shared. okf-rs owns a description it wrote while it matches `x-okf-rs-description-hash`: a newer description from the source (a DITA `shortdesc`, or `--enrich`) replaces it, and without one it stays. A description equal to the source's counts as okf-rs's too, which covers bundles from okf-rs 0.8. Any other description is a person's, copied byte for byte with its comments, and the hash is dropped.
+- Every other key is copied byte for byte, with the comments above it, after okf-rs's keys: `verified`, `status`, `superseded_by`, `stale_after`, `sources`, `x-` keys and unknown keys, at the top level and inside `generated`. In the root `index.md` that includes `title`, `description` and `license`, which okf-rs never writes. The comments above `generated` and on its key line are kept too. The comments of a key okf-rs owns go with that key.
+- In a file from okf-rs 0.8, recognized by `generated.by` (or, for the root, `generator_name: okf-rs`), the 0.8 keys `resource`, `relationships` and `visibility` (root: `generator_name`, `generator_version`, `source_revision`) are dropped, since their content is regenerated under the new names. In any other file they are kept.
+- okf-rs 0.8 wrote a concept named `log` to `log.md`, which OKF 0.3 reserves. Such a concept is now `log-2.md` (the next one `log-3.md`, and so on), and the upgrade moves what people added from the old file to the new one.
+
+Before writing anything, `generate` collects every problem in the bundle and stops with a report listing all of them, leaving the bundle and `.okf-cache.json` untouched:
+
+- frontmatter that isn't valid YAML;
+- frontmatter that can only be merged by losing its comments (flow style, or an alias across entries), or any merge that would drop a comment okf-rs doesn't own;
+- a body edited by hand since okf-rs wrote it, or a removed `x-okf-rs-body-hash`. `generate --discard-body-edits` overwrites such bodies and lists each one;
+- a file okf-rs didn't write at a path where okf-rs writes a concept, a kind index or the root index;
+- a file whose path differs only in case from one okf-rs writes, on a file system that tells them apart;
+- in a file from okf-rs 0.8, a relative path in a path field (`superseded_by`, `sources[].resource`, ...), which OKF 0.2 and 0.3 read from different places.
+
+The new bundle is built in `.<name>.okf-rs-staging` next to the output, with every file okf-rs didn't write copied in unchanged, and checked against the conformance rules. It then replaces the output by two renames, through `.<name>.okf-rs-previous`. So the output must be a directory okf-rs can rename: not a mount point, and on the same file system as its parent. A run that is killed leaves the old bundle or the new one, and the next `generate` cleans up or restores the previous bundle. If the output was created again in the meantime, it stops and asks which one to keep. The cache is written only after the swap. A run that would change nothing leaves the bundle alone.
+
+While it works, `generate` holds a lock, `.<name>.okf-rs-lock` next to the output, so a second `generate` or `watch` on the same bundle stops at once. If a file in the bundle changes while the new one is being built, `generate` stops before the swap instead of dropping the change.
+
+Files okf-rs wrote in an earlier run for concepts that no longer exist are left out of the new bundle.
+
+`generate --check-fresh` regenerates over a copy of the bundle with the same merge, so a hand-written description or `verified` event isn't drift, and reports an OKF 0.2 bundle as stale. `generate --check-determinism` uses one clock for all its runs.
 
 ---
 
@@ -203,10 +251,17 @@ Every `relationships.<kind>` entry `okf-rs` writes also carries edge-level prove
 
 Validate that a generated (or hand-edited) bundle is a conformant OKF bundle before it is committed, published, or consumed by an agent.
 
-`okf-rs validate` applies the rules of OKF v0.3, as pinned in [`okf-spec/`](okf-spec/), and nothing from v0.2. It does not check the declared `okf_version` yet: that comes with the generator's switch to v0.3 ([`migration-okf-03.md`](migration-okf-03.md), PR 3). Its checks fall into two classes ([`decisions.md`](decisions.md), D7):
+`okf-rs validate` applies the rules of OKF v0.3, as pinned in [`okf-spec/`](okf-spec/), and nothing from v0.2. Its checks fall into two classes ([`decisions.md`](decisions.md), D7):
 
 - **Conformance**: what the OKF spec requires of any bundle, whoever wrote it. These rules live in `okf-parser` (`bundle::conformance`) so that every reader applies the same ones. A bundle that follows the spec has no conformance error, so `validate --conformance` never fails on a valid OKF bundle.
-- **Quality**: what okf-rs expects of a bundle it can query well. A finding that means the bundle is broken is an error in a file okf-rs wrote and a warning in any other file, because a hand-written or third-party file isn't held to okf-rs's conventions. A file counts as okf-rs's when its `generated.by` is `okf-rs/<version>`. The root `index.md` and the per-kind `index.md` files also count when the root `index.md` names okf-rs as the generator.
+- **Quality**: what okf-rs expects of a bundle it can query well. A finding that means the bundle is broken is an error in a file okf-rs wrote and a warning in any other file, because a hand-written or third-party file isn't held to okf-rs's conventions. A file counts as okf-rs's when its `generated.by` is `okf-rs/<version>`. The root `index.md` and the per-kind `index.md` files also count when the root `index.md` names okf-rs in `x-okf-rs-generator.name`.
+
+**Declared version.** okf-rs reads OKF 0.3 only ([`decisions.md`](decisions.md), D11). Every command that opens a bundle (`validate`, `search`, `graph`, `explore`, `coverage`, `docs`, `diff-bundles` and the MCP tools) first checks the root `index.md`'s `okf_version`, through `okf_parser::version::require_v03`:
+
+- `"0.3"`: read.
+- A version below 0.3, or a bundle with a concept file from okf-rs 0.8 or earlier: refused, with a message that says to run `okf-rs generate`, which rewrites the bundle as OKF 0.3 and keeps what people added.
+- A version above 0.3, or a value that isn't `<major>.<minor>`: read as OKF 0.3, with a warning (§12). `validate` reports it as one conformance warning, so it never fails a run.
+- No declared version: read only if the bundle passes the conformance rules. `validate` reports those errors instead of refusing.
 
 `--conformance` and `--quality` run one class each, and `--all` (the default) runs both. Each finding is printed with its severity and class, as in `error[conformance]: <file>: <message>` or `warning[quality]: <file>: <message>`. The command fails when it reports any error, and when the path it is given isn't a directory or holds no `.md` file. With `--ci`, it also fails on an orphaned concept and on a missing root `index.md`. Both are quality findings, so `--ci` can't be combined with `--conformance`.
 
@@ -234,9 +289,9 @@ Quality checks:
 
 - The bundle has a root `index.md` (always a warning)
 - No two concepts have ids that differ only in case, which a case-insensitive file system can't hold
-- No two concepts okf-rs wrote come from the same `resource` (the same source symbol emitted twice). Modules and the symbols they contain are compared separately.
-- Frontmatter `relationships` targets (`calls`, `called_by`, `imports`, `member_of`, ...) resolve to concepts in the bundle (external targets exempted), whether each target is written as a bare id or as a `{target, resolved_by, confidence}` mapping
-- A `confidence` that isn't `exact`/`semantic`, or an explicitly empty `resolved_by`, on a `relationships` entry. A missing `resolved_by`/`confidence` isn't flagged, since it falls back to the same default a bare-string entry gets. A `resolver_version` without a resolver is always a warning.
+- No two concepts okf-rs wrote come from the same `x-okf-rs-source` (the same source symbol emitted twice). Modules and the symbols they contain are compared separately.
+- `x-okf-rs-relationships` targets (`calls`, `called_by`, `imports`, `member_of`, ...) resolve to concepts in the bundle (external targets exempted), whether each target is written as a bare id or as a `{target, resolved_by, confidence}` mapping
+- A `confidence` that isn't `exact`/`semantic`, or an explicitly empty `resolved_by`, on an `x-okf-rs-relationships` entry. A missing `resolved_by`/`confidence` isn't flagged, since it falls back to the same default a bare-string entry gets. A `resolver_version` without a resolver is always a warning.
 - `calls`/`called_by` are symmetric bundle-wide: a `Calls` edge with no matching reverse `CalledBy` (or the reverse) is always a warning. This is the only relationship pair checked, since it's the only one written as two sides of the same edge.
 - Markdown links (§6) resolve to files in the bundle. A link that leaves the bundle root is reported too, since a reader treats it as external and never follows it. A second link to the same Markdown file and anchor within one top-level section is redundant (always a warning). In a `log.md`, each `## YYYY-MM-DD` date is its own section. Links within a file (in-page anchors) and links to assets are never redundant.
 - Every concept is reachable from the root `index.md` through links (an orphan is always a warning)

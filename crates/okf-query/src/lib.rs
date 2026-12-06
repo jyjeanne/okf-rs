@@ -55,7 +55,7 @@
 //! # fs::create_dir_all(dir.join("functions")).unwrap();
 //! # fs::write(
 //! #     dir.join("functions/f.md"),
-//! #     "---\ntype: Rust Function\ntitle: f\nresource: src/lib.rs#L1\n---\n\nbody\n",
+//! #     "---\ntype: Rust Function\ntitle: f\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
 //! # ).unwrap();
 //! // A Rust tool embedding okf-query directly gets a typed report, not
 //! // text to re-parse.
@@ -94,6 +94,8 @@ pub fn require_bundle(bundle: &Path) -> Result<()> {
     if bundle.is_dir() {
         Ok(())
     } else {
+        // An interrupted `generate` leaves no bundle: say how to restore it.
+        okf_parser::version::require_v03(bundle)?;
         Err(anyhow!(
             "no bundle found at {} — run `okf-rs generate` first",
             bundle.display()
@@ -1079,12 +1081,12 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L1\nrelationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/auth/decode_jwt.md",
-            "---\ntype: Rust Function\ntitle: decode_jwt\nresource: src/auth.rs#L5\nrelationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: decode_jwt\nx-okf-rs-source: src/auth.rs#L5\nx-okf-rs-relationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
         );
         dir
     }
@@ -1103,7 +1105,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/other.md",
-            "---\ntype: Rust Function\ntitle: other\ndescription: Verifies the signature on a JSON Web Token.\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: other\ndescription: Verifies the signature on a JSON Web Token.\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let text = search_ranked(dir.path(), "signature").unwrap();
@@ -1190,7 +1192,7 @@ mod tests {
         write(
             dir.path(),
             "functions/format/currency.md",
-            "---\ntype: Rust Function\ntitle: format_currency\ndescription: Formats a currency amount for locale-aware display.\nresource: src/format.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: format_currency\ndescription: Formats a currency amount for locale-aware display.\nx-okf-rs-source: src/format.rs#L1\n---\n\nbody\n",
         );
         let text = explore(dir.path(), "currency amount for display").unwrap();
         assert!(text.starts_with("functions/format/currency — Rust Function"));
@@ -1239,6 +1241,7 @@ mod tests {
             is_public: false,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }
@@ -1320,7 +1323,7 @@ mod tests {
         write(
             dir.path(),
             "functions/format/currency.md",
-            "---\ntype: Rust Function\ntitle: format_currency\ndescription: Formats a currency amount for display.\nresource: src/format.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: format_currency\ndescription: Formats a currency amount for display.\nx-okf-rs-source: src/format.rs#L1\n---\n\nbody\n",
         );
         // Overwrite verify_token's own file so it carries a description
         // (sample_bundle's copy has none, and an undescribed concept is
@@ -1328,7 +1331,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\ndescription: Verifies a signed authentication token.\nresource: src/auth.rs#L1\nrelationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\ndescription: Verifies a signed authentication token.\nx-okf-rs-source: src/auth.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
         );
 
         let mut responses = HashMap::new();
@@ -1441,12 +1444,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
 
         let text = explain(dir.path(), "functions/a", "functions/b").unwrap();
@@ -1460,12 +1463,12 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/b.md",
-            "---\ntype: Rust Function\ntitle: b\nresource: src/lib.rs#L2\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: b\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
         );
 
         let text = explain(dir.path(), "functions/a", "functions/b").unwrap();
@@ -1510,7 +1513,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/unused.md",
-            "---\ntype: Rust Function\ntitle: unused\ndescription: Dead code, never called.\ntags: [dead-code]\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: unused\ndescription: Dead code, never called.\ntags: [dead-code]\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let text = coverage(dir.path()).unwrap();
@@ -1526,12 +1529,12 @@ mod tests {
         write(
             dir.path(),
             "packages/demo.md",
-            "---\ntype: Rust Package\ntitle: demo\nresource: Cargo.toml\n---\n\nbody\n",
+            "---\ntype: Rust Package\ntitle: demo\nx-okf-rs-source: Cargo.toml\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/lib.md",
-            "---\ntype: Rust Module\ntitle: lib\nresource: src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: lib\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
         );
 
         let text = coverage(dir.path()).unwrap();
@@ -1562,7 +1565,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/unused.md",
-            "---\ntype: Rust Function\ntitle: unused\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: unused\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let text = graph_stats(dir.path()).unwrap();
@@ -1577,7 +1580,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/recursive.md",
-            "---\ntype: Rust Function\ntitle: recursive\nresource: src/auth.rs#L30\nrelationships:\n  calls:\n    - functions/auth/recursive\n  called_by:\n    - functions/auth/recursive\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: recursive\nx-okf-rs-source: src/auth.rs#L30\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/recursive\n  called_by:\n    - functions/auth/recursive\n---\n\nbody\n",
         );
 
         let text = graph_stats(dir.path()).unwrap();
@@ -1612,7 +1615,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/unused.md",
-            "---\ntype: Rust Function\ntitle: unused\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: unused\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let text = graph_isolated(dir.path()).unwrap();
@@ -1648,32 +1651,32 @@ mod tests {
         write(
             dir.path(),
             "packages/core.md",
-            "---\ntype: Rust Package\ntitle: core\nresource: core/Cargo.toml\n---\n\nbody\n",
+            "---\ntype: Rust Package\ntitle: core\nx-okf-rs-source: core/Cargo.toml\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "packages/app.md",
-            "---\ntype: Rust Package\ntitle: app\nresource: app/Cargo.toml\n---\n\nbody\n",
+            "---\ntype: Rust Package\ntitle: app\nx-okf-rs-source: app/Cargo.toml\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/core.md",
-            "---\ntype: Rust Module\ntitle: core\nresource: core/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/core\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: core\nx-okf-rs-source: core/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/core\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/app.md",
-            "---\ntype: Rust Module\ntitle: app\nresource: app/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/app\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: app\nx-okf-rs-source: app/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/app\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/app_fn.md",
-            "---\ntype: Rust Function\ntitle: app_fn\nresource: app/src/lib.rs#L1\nrelationships:\n  calls:\n    - functions/core_fn\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: app_fn\nx-okf-rs-source: app/src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/core_fn\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/core_fn.md",
-            "---\ntype: Rust Function\ntitle: core_fn\nresource: core/src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: core_fn\nx-okf-rs-source: core/src/lib.rs#L1\n---\n\nbody\n",
         );
 
         let layers = graph_layers(dir.path()).unwrap();
@@ -1702,12 +1705,12 @@ mod tests {
         write(
             dir.path(),
             "classes/RequestBuilder.md",
-            "---\ntype: Rust Class\ntitle: RequestBuilder\nresource: src/req.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Class\ntitle: RequestBuilder\nx-okf-rs-source: src/req.rs#L1\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/RequestBuilder/build.md",
-            "---\ntype: Rust Method\ntitle: build\nresource: src/req.rs#L5\n---\n\nbody\n",
+            "---\ntype: Rust Method\ntitle: build\nx-okf-rs-source: src/req.rs#L5\n---\n\nbody\n",
         );
 
         let text = graph_patterns(dir.path()).unwrap();
@@ -1730,7 +1733,7 @@ mod tests {
         write(
             dir.path(),
             "classes/UserModel.md",
-            "---\ntype: Rust Class\ntitle: UserModel\nresource: src/models.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Class\ntitle: UserModel\nx-okf-rs-source: src/models.rs#L1\n---\n\nbody\n",
         );
 
         let text = graph_features(dir.path()).unwrap();
@@ -1755,7 +1758,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/other.md",
-            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let server = start_mock_server("looks related");
@@ -1773,7 +1776,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/other.md",
-            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
 
         let server = start_mock_server("NO");
@@ -1877,32 +1880,32 @@ mod tests {
         write(
             dir.path(),
             "packages/core.md",
-            "---\ntype: Rust Package\ntitle: core\nresource: core/Cargo.toml\n---\n\nbody\n",
+            "---\ntype: Rust Package\ntitle: core\nx-okf-rs-source: core/Cargo.toml\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "packages/app.md",
-            "---\ntype: Rust Package\ntitle: app\nresource: app/Cargo.toml\n---\n\nbody\n",
+            "---\ntype: Rust Package\ntitle: app\nx-okf-rs-source: app/Cargo.toml\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/core.md",
-            "---\ntype: Rust Module\ntitle: core\nresource: core/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/core\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: core\nx-okf-rs-source: core/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/core\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "modules/app.md",
-            "---\ntype: Rust Module\ntitle: app\nresource: app/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/app\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: app\nx-okf-rs-source: app/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/app\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/app_fn.md",
-            "---\ntype: Rust Function\ntitle: app_fn\nresource: app/src/lib.rs#L1\nrelationships:\n  calls:\n    - functions/core_fn\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: app_fn\nx-okf-rs-source: app/src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/core_fn\n---\n\nbody\n",
         );
         write(
             dir.path(),
             "functions/core_fn.md",
-            "---\ntype: Rust Function\ntitle: core_fn\nresource: core/src/lib.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: core_fn\nx-okf-rs-source: core/src/lib.rs#L1\n---\n\nbody\n",
         );
         let concepts = load_concepts(dir.path()).unwrap();
 
@@ -1929,7 +1932,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\ndescription: Verifies a signed authentication token.\nresource: src/auth.rs#L1\nrelationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\ndescription: Verifies a signed authentication token.\nx-okf-rs-source: src/auth.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\nbody\n",
         );
         let mut responses = HashMap::new();
         responses.insert(
@@ -1957,7 +1960,7 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/other.md",
-            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nresource: src/auth.rs#L20\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: other\ndescription: Reads an auth token from the request header.\nx-okf-rs-source: src/auth.rs#L20\n---\n\nbody\n",
         );
         let server = start_mock_server("looks related");
         let client = client_for(&server);

@@ -11,9 +11,65 @@
 
 pub mod conformance;
 
+/// Where `okf-generator` builds a new bundle before swapping it in for
+/// `output`: `.<name>.okf-rs-staging`, next to it on the same file system
+/// (`docs/migration-okf-03.md`, D12 rule 5). The leading `.` keeps it out
+/// of any bundle walk.
+pub fn staging_dir(output: &Path) -> PathBuf {
+    sibling_dir(output, "okf-rs-staging")
+}
+
+/// Where the previous bundle waits during the swap:
+/// `.<name>.okf-rs-previous`. Found on its own, without `output`, it means
+/// a swap was interrupted.
+pub fn previous_dir(output: &Path) -> PathBuf {
+    sibling_dir(output, "okf-rs-previous")
+}
+
+/// The lock `generate` holds while it replaces `output`:
+/// `.<name>.okf-rs-lock`, so two runs never write the same bundle at once.
+pub fn lock_file(output: &Path) -> PathBuf {
+    sibling_dir(output, "okf-rs-lock")
+}
+
+/// The directory `generate` replaces for `output`: `output` itself, or the
+/// directory it links to when it is a symbolic link, so the link keeps
+/// pointing at the bundle. The link is read even when its target is
+/// missing, as it is while an interrupted swap waits to be undone.
+pub fn swap_target(output: &Path) -> PathBuf {
+    match fs::symlink_metadata(output) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            if let Ok(resolved) = fs::canonicalize(output) {
+                return resolved;
+            }
+            match fs::read_link(output) {
+                Ok(target) if target.is_absolute() => target,
+                Ok(target) => output.parent().unwrap_or(Path::new("")).join(target),
+                Err(_) => output.to_path_buf(),
+            }
+        }
+        _ => output.to_path_buf(),
+    }
+}
+
+fn sibling_dir(output: &Path, suffix: &str) -> PathBuf {
+    let absolute;
+    let output = if output.file_name().is_some() {
+        output
+    } else {
+        absolute = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+        absolute.as_path()
+    };
+    let name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bundle".to_string());
+    output.with_file_name(format!(".{name}.{suffix}"))
+}
+
 use crate::frontmatter::{self, Frontmatter};
 use crate::lifecycle::Lifecycle;
-use crate::{timestamp, values};
+use crate::{keys, timestamp, values};
 use crate::{Concept, Confidence, Location, RelationKind, Relationship};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -226,7 +282,14 @@ impl RootMetadata {
 /// `target_display` is resolved by looking up the target concept's title
 /// among the concepts just loaded, falling back to the raw target id for
 /// links that point outside the bundle (e.g. external imports).
+///
+/// Fails unless okf-rs can read the bundle as OKF 0.3
+/// ([`crate::version::require_v03`]). A newer or malformed declared
+/// version is read with a warning on stderr.
 pub fn read_bundle(bundle_dir: &Path) -> Result<Vec<Concept>> {
+    if let Some(warning) = crate::version::require_v03(bundle_dir)? {
+        crate::version::warn_once(bundle_dir, &warning);
+    }
     let mut concepts = Vec::new();
     for file in walk(bundle_dir)? {
         if !is_concept_file(&file.path) {
@@ -284,7 +347,7 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
 
     let description = values::string(mapping.get("description")).map(str::to_string);
 
-    let location = values::string(mapping.get("resource"))
+    let location = values::string(mapping.get(keys::SOURCE))
         .and_then(Location::parse)
         .unwrap_or(Location {
             file: String::new(),
@@ -294,7 +357,7 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
 
     let tags = values::tags(mapping.get("tags"));
 
-    let is_public = values::string(mapping.get("visibility")) != Some("private");
+    let is_public = values::string(mapping.get(keys::VISIBILITY)) != Some("private");
 
     let lifecycle = Lifecycle::from_frontmatter(&mapping);
 
@@ -306,7 +369,7 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
         .and_then(timestamp::Timestamp::instant);
 
     let relationships = mapping
-        .get("relationships")
+        .get(keys::RELATIONSHIPS)
         .and_then(|v| v.as_mapping())
         .map(|rel_map| {
             let mut rels = Vec::new();
@@ -356,6 +419,7 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
         is_public,
         generated_at,
         lifecycle,
+        source_digest: None,
         relationships,
     })
 }
@@ -431,12 +495,12 @@ mod tests {
         write(
             dir.path(),
             "functions/auth/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/auth.rs#L4-L6\ntags:\n  - auth\nrelationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\n# Signature\n\n`fn verify_token(&self, token: &str) -> bool`\n\n# Calls\n\n- [decode_jwt](decode_jwt.md)\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/auth.rs#L4-L6\ntags:\n  - auth\nx-okf-rs-relationships:\n  calls:\n    - functions/auth/decode_jwt\n---\n\n# Signature\n\n`fn verify_token(&self, token: &str) -> bool`\n\n# Calls\n\n- [decode_jwt](decode_jwt.md)\n",
         );
         write(
             dir.path(),
             "functions/auth/decode_jwt.md",
-            "---\ntype: Rust Function\ntitle: decode_jwt\nresource: src/auth.rs#L10\nvisibility: private\nrelationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: decode_jwt\nx-okf-rs-source: src/auth.rs#L10\nx-okf-rs-visibility: private\nx-okf-rs-relationships:\n  called_by:\n    - functions/auth/verify_token\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -479,7 +543,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -498,7 +562,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n      resolver_version: 1.88.0\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n      resolver_version: 1.88.0\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -514,7 +578,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - target: functions/b\n      resolved_by: rust-analyzer\n      confidence: semantic\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -527,7 +591,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - target: functions/b\n      confidence: not-a-real-value\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - target: functions/b\n      confidence: not-a-real-value\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -545,7 +609,7 @@ mod tests {
         write(
             dir.path(),
             "functions/a.md",
-            "---\ntype: Rust Function\ntitle: a\nresource: src/lib.rs#L1\nrelationships:\n  calls:\n    - resolved_by: tree-sitter\n      confidence: exact\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - resolved_by: tree-sitter\n      confidence: exact\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -573,7 +637,7 @@ mod tests {
         write(
             dir.path(),
             "modules/auth.md",
-            "---\ntype: Rust Module\ntitle: auth\nresource: src/auth.rs#L1\nrelationships:\n  imports:\n    - external/std-collections-hashmap\n---\n\nbody\n",
+            "---\ntype: Rust Module\ntitle: auth\nx-okf-rs-source: src/auth.rs#L1\nx-okf-rs-relationships:\n  imports:\n    - external/std-collections-hashmap\n---\n\nbody\n",
         );
 
         let concepts = read_bundle(dir.path()).unwrap();
@@ -772,7 +836,13 @@ mod tests {
     fn reserved_files_are_never_read_as_concepts() {
         let dir = tempfile::tempdir().unwrap();
         let concept = "---\ntype: Rust Function\ntitle: x\n---\n";
-        write(dir.path(), "index.md", concept);
+        // Declared, so the frontmatter in the reserved files below, which
+        // OKF 0.3 doesn't allow, doesn't stop the read (D11).
+        write(
+            dir.path(),
+            "index.md",
+            "---\nokf_version: \"0.3\"\ntype: Rust Function\ntitle: x\n---\n",
+        );
         write(dir.path(), "functions/index.md", concept);
         write(dir.path(), "log.md", concept);
         write(dir.path(), "functions/log.md", concept);
@@ -895,9 +965,26 @@ mod tests {
         assert!(!c.lifecycle.is_stale(now));
     }
 
+    /// The frontmatter of every concept file of an okf-rs 0.8 fixture, by
+    /// id. `read_bundle` refuses these OKF 0.2 bundles (D11), so the tests
+    /// below read the files directly.
+    fn fixture_frontmatter(bundle: &Path) -> Vec<(String, serde_yaml::Mapping, String)> {
+        walk(bundle)
+            .unwrap()
+            .into_iter()
+            .filter(|file| is_concept_file(&file.path))
+            .filter_map(|file| {
+                let content = fs::read_to_string(&file.path).unwrap();
+                let (mapping, body) = frontmatter::read(&content)?;
+                let id = file.relative.strip_suffix(".md").unwrap().to_string();
+                Some((id, mapping, body.to_string()))
+            })
+            .collect()
+    }
+
     /// The bundle okf-rs 0.8.0 wrote, with the hand edits listed in
-    /// `tests/fixtures/upgrade-0.8/README.md`, reads into the model with
-    /// every edit visible.
+    /// `tests/fixtures/upgrade-0.8/README.md`: `read_bundle` refuses it,
+    /// and the lifecycle rules read every edit.
     #[test]
     fn reads_the_hand_edits_of_the_okf_rs_0_8_fixture() {
         use crate::lifecycle::Staleness;
@@ -905,11 +992,23 @@ mod tests {
         use chrono::TimeZone;
 
         let bundle = repo_root().join("tests/fixtures/upgrade-0.8/v08-edited");
-        let concepts = read_bundle(&bundle).unwrap();
-        // 12 okf-rs concepts. `notes/design.md` has the type `Design Note`,
-        // which isn't an okf-rs type, so `read_bundle` skips it.
-        assert_eq!(concepts.len(), 12);
-        let concept = |id: &str| concepts.iter().find(|c| c.id == id).unwrap();
+        let error = read_bundle(&bundle).unwrap_err().to_string();
+        assert!(error.contains("is an OKF 0.2 bundle"), "{error}");
+
+        let files = fixture_frontmatter(&bundle);
+        // 12 okf-rs concepts and the hand-written note.
+        assert_eq!(files.len(), 13);
+        struct Read {
+            lifecycle: Lifecycle,
+            description: Option<String>,
+        }
+        let concept = |id: &str| {
+            let (_, mapping, _) = files.iter().find(|(i, _, _)| i == id).unwrap();
+            Read {
+                lifecycle: Lifecycle::from_frontmatter(mapping),
+                description: values::string(mapping.get("description")).map(str::to_string),
+            }
+        };
         let now = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
 
         // E2: okf-rs 0.8 writes `generated.by` without `at`, so every
@@ -995,15 +1094,22 @@ mod tests {
     #[test]
     fn the_okf_rs_0_8_fixtures_differ_only_in_managed_keys() {
         let fixtures = repo_root().join("tests/fixtures/upgrade-0.8");
-        let plain = read_bundle(&fixtures.join("v08-plain")).unwrap();
-        let edited = read_bundle(&fixtures.join("v08-edited")).unwrap();
+        let plain = fixture_frontmatter(&fixtures.join("v08-plain"));
+        let edited: Vec<_> = fixture_frontmatter(&fixtures.join("v08-edited"))
+            .into_iter()
+            .filter(|(id, _, _)| id != "notes/design")
+            .collect();
         assert_eq!(plain.len(), edited.len());
-        for (plain, edited) in plain.iter().zip(&edited) {
-            assert_eq!(plain.id, edited.id);
-            assert_eq!(plain.relationships, edited.relationships);
-            assert_eq!(plain.location, edited.location);
-            assert_eq!(plain.signature, edited.signature);
-            assert_eq!(plain.lifecycle.generated, edited.lifecycle.generated);
+        for ((id, plain, plain_body), (edited_id, edited, edited_body)) in plain.iter().zip(&edited)
+        {
+            assert_eq!(id, edited_id);
+            for key in ["type", "title", "resource", "relationships", "visibility"] {
+                assert_eq!(plain.get(key), edited.get(key), "{id}: {key}");
+            }
+            let by =
+                |m: &serde_yaml::Mapping| m.get("generated").and_then(|g| g.get("by")).cloned();
+            assert_eq!(by(plain), by(edited), "{id}");
+            assert_eq!(plain_body, edited_body, "{id}");
         }
     }
 }

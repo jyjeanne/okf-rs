@@ -140,6 +140,7 @@ mod tests {
             is_public: true,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }

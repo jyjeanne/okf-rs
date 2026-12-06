@@ -142,6 +142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-buffer"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -255,6 +264,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -304,12 +322,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "crypto-common"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+dependencies = [
+ "generic-array",
+ "typenum",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "digest"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
 ]
 
 [[package]]
@@ -460,6 +498,16 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "generic-array"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+dependencies = [
+ "typenum",
+ "version_check",
 ]
 
 [[package]]
@@ -981,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "okf-analyzer"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-core",
@@ -998,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "okf-arch"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "okf-graph",
  "okf-parser",
@@ -1007,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "okf-cli"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "clap",
@@ -1026,9 +1074,10 @@ dependencies = [
 
 [[package]]
 name = "okf-core"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
+ "chrono",
  "encoding_rs",
  "ignore",
  "okf-parser",
@@ -1038,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "okf-dita"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-parser",
@@ -1050,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "okf-docs"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-parser",
@@ -1061,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "okf-enrich"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-graph",
@@ -1075,27 +1124,29 @@ dependencies = [
 
 [[package]]
 name = "okf-generator"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "chrono",
+ "okf-core",
  "okf-parser",
  "okf-render",
  "serde",
  "serde_yaml",
  "tempfile",
+ "walkdir",
 ]
 
 [[package]]
 name = "okf-graph"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "okf-parser",
 ]
 
 [[package]]
 name = "okf-lsp"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-parser",
@@ -1105,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "okf-mcp"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1123,19 +1174,20 @@ dependencies = [
 
 [[package]]
 name = "okf-parser"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "chrono",
  "serde",
  "serde_yaml",
+ "sha2",
  "tempfile",
  "walkdir",
 ]
 
 [[package]]
 name = "okf-query"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-arch",
@@ -1150,14 +1202,14 @@ dependencies = [
 
 [[package]]
 name = "okf-render"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "okf-parser",
 ]
 
 [[package]]
 name = "okf-search"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-parser",
@@ -1168,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "okf-tree-sitter"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1191,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "okf-validator"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "okf-parser",
@@ -1201,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "okf-watch"
-version = "0.8.0"
+version = "0.9.0-dev"
 dependencies = [
  "anyhow",
  "notify",
@@ -1605,6 +1657,17 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -2089,6 +2152,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49d64318d8311fc2668e48b63969f4343e0a85c4a109aa8460d6672e364b8bd1"
 
 [[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2165,6 +2234,12 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "walkdir"

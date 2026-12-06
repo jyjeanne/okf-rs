@@ -156,10 +156,15 @@ fn handle_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match tools::call_with(name, &arguments, bundle, cache, plan_change) {
-                Ok(text) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false,
-                })),
+                Ok(text) => {
+                    // A second item, so a JSON result stays parseable.
+                    let mut content = vec![json!({ "type": "text", "text": text })];
+                    if let Some(warning) = cache.version_warning(bundle) {
+                        content
+                            .push(json!({ "type": "text", "text": format!("warning: {warning}") }));
+                    }
+                    Ok(json!({ "content": content, "isError": false }))
+                }
                 Err(e) => Ok(json!({
                     "content": [{ "type": "text", "text": e.to_string() }],
                     "isError": true,
@@ -323,7 +328,7 @@ mod tests {
         write(
             dir.path(),
             "functions/verify_token.md",
-            "---\ntype: Rust Function\ntitle: verify_token\nresource: src/main.rs#L1\n---\n\nbody\n",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
         );
 
         let response = handle_message(
@@ -364,5 +369,67 @@ mod tests {
         assert_eq!(response["result"]["isError"], true);
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("okf-rs generate"));
+    }
+
+    fn call_search(bundle: &std::path::Path) -> serde_json::Value {
+        handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "search", "arguments": { "query": "verify_token" } },
+            }),
+            bundle,
+            &cache::BundleCache::new(),
+            &okf_query::PlanChangeOptions::default(),
+        )
+        .unwrap()
+    }
+
+    /// §6.5: an OKF 0.2 bundle is a tool error with the CLI's text.
+    #[test]
+    fn tools_call_refuses_an_okf_0_2_bundle_with_the_upgrade_message() {
+        let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/upgrade-0.8/v08-plain");
+        let response = call_search(&bundle);
+        assert!(response.get("error").is_none());
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("is an OKF 0.2 bundle. This version of okf-rs reads OKF 0.3 only.\nIf okf-rs made this bundle, run `okf-rs generate`"),
+            "{text}"
+        );
+    }
+
+    /// §6.5: a newer declared version is read, and the warning comes with
+    /// the results, as a second content item so the first stays parseable.
+    #[test]
+    fn tools_call_returns_the_newer_version_warning_with_its_results() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.md",
+            "---\nokf_version: \"0.4\"\n---\n\n# Index\n",
+        );
+        write(
+            dir.path(),
+            "functions/verify_token.md",
+            "---\ntype: Rust Function\ntitle: verify_token\nx-okf-rs-source: src/main.rs#L1\n---\n\nbody\n",
+        );
+        let response = call_search(dir.path());
+        assert_eq!(response["result"]["isError"], false);
+        let content = response["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{content:?}");
+        assert!(content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("verify_token"));
+        let warning = content[1]["text"].as_str().unwrap();
+        assert!(
+            warning.starts_with("warning: ")
+                && warning
+                    .contains("is an OKF 0.4 bundle. This version of okf-rs reads it as OKF 0.3,"),
+            "{warning}"
+        );
     }
 }

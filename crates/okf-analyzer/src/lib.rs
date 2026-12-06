@@ -114,6 +114,23 @@ pub fn analyze_with_cache(
     analyze_with_cache_lsp(project, cache, false)
 }
 
+/// Fills in each concept's [`Concept::source_digest`] from `source`, the
+/// text of the file it was extracted from: the digest of its own lines
+/// (`location`, 1-based and inclusive) with whitespace collapsed. Part of
+/// the fingerprint that decides when `generated.at` moves
+/// (`docs/migration-okf-03.md`, D5). Computed on every run, from the text
+/// just read, so a cached extraction gets the same value as a fresh one.
+fn set_source_digests(concepts: &mut [Concept], source: &str) {
+    let lines: Vec<&str> = source.lines().collect();
+    for concept in concepts {
+        let start = concept.location.start_line.max(1) - 1;
+        let end = concept.location.end_line.min(lines.len());
+        let own = lines.get(start..end).unwrap_or(&[]);
+        let text = okf_parser::digest::collapse_whitespace(own.iter().copied());
+        concept.source_digest = Some(okf_parser::digest::sha256(&[&text]));
+    }
+}
+
 /// Like [`analyze_with_cache`], but when `use_lsp` is true, also attempts
 /// to resolve calls whose callee name matches more than one candidate
 /// project-wide by asking that call site's real language server exactly
@@ -187,7 +204,7 @@ pub fn analyze_with_cache_lsp_warmed(
                 .with_context(|| format!("failed to read {}", file.relative_path))?;
             let hash = cache::hash_content(&source);
 
-            let (extraction, reused) = match cache.get(&file.relative_path, hash) {
+            let (mut extraction, reused) = match cache.get(&file.relative_path, hash) {
                 Some(extraction) => (extraction, true),
                 None => {
                     let extraction = okf_tree_sitter::extract_source(&source, file)
@@ -195,6 +212,7 @@ pub fn analyze_with_cache_lsp_warmed(
                     (extraction, false)
                 }
             };
+            set_source_digests(&mut extraction.concepts, &source);
             Ok(FileParseResult {
                 relative_path: file.relative_path.clone(),
                 language: file.language,
@@ -1093,6 +1111,7 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
             is_public: true,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         });
     }
@@ -1433,6 +1452,7 @@ mod tests {
             is_public: true,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }

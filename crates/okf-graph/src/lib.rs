@@ -5,7 +5,7 @@
 //! where those concepts came from: a fresh `okf-analyzer` run, or a
 //! previously written bundle read back with `okf_parser::read_bundle`
 //! (which restores the `Calls`/`CalledBy`/`Imports`/... relationships
-//! from the bundle's `relationships` frontmatter field). `okf-rs graph`
+//! from the bundle's `x-okf-rs-relationships` frontmatter key). `okf-rs graph`
 //! uses the latter — it queries an existing bundle on disk rather than
 //! re-analyzing the project from source, the same way `okf-search` and
 //! `okf-validator` do.
@@ -42,6 +42,7 @@
 //! #         is_public: true,
 //! #         generated_at: None,
 //! #         lifecycle: Default::default(),
+//! #         source_digest: None,
 //! #         relationships: Vec::new(),
 //! #     }
 //! # }
@@ -553,6 +554,7 @@ mod tests {
             is_public,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }

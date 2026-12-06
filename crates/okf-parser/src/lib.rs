@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub mod bundle;
+pub mod digest;
 pub mod frontmatter;
+pub mod keys;
 pub mod lifecycle;
 pub mod markdown;
 pub mod path;
@@ -236,7 +238,7 @@ impl RelationKind {
     }
 
     /// The snake_case key this relation kind is grouped under in a
-    /// bundle's `relationships` frontmatter field (see `okf-generator`
+    /// bundle's `x-okf-rs-relationships` frontmatter key (see `okf-generator`
     /// and [`crate::read_bundle`]), e.g. `called_by`.
     pub fn frontmatter_key(&self) -> &'static str {
         match self {
@@ -408,8 +410,8 @@ impl fmt::Display for Location {
 }
 
 impl Location {
-    /// Reverses [`Location`]'s `Display` impl, parsing a frontmatter
-    /// `resource` value like `src/main.rs#L4-L6` or `src/main.rs#L4` back
+    /// Reverses [`Location`]'s `Display` impl, parsing an
+    /// `x-okf-rs-source` value like `src/main.rs#L4-L6` or `src/main.rs#L4` back
     /// into a `Location` (see [`crate::read_bundle`]).
     pub fn parse(resource: &str) -> Option<Self> {
         let (file, lines) = resource.rsplit_once('#')?;
@@ -451,16 +453,20 @@ pub struct Concept {
     /// tracking lands. `Module` and `Package` concepts are always public
     /// — they're structural, not something a language marks private.
     pub is_public: bool,
-    /// The content's last meaningful change, if it can be derived
-    /// deterministically from source control (e.g. the git commit date of
-    /// the file). Rendered into the OKF v0.2 `generated.at` frontmatter
-    /// field (`okf-generator` always fills in the sibling `generated.by`
-    /// with the `okf-rs/<version>` actor, since the producer is always
-    /// known). `None` when no such source is available — okf-rs never
-    /// stamps concepts with the wall-clock extraction time, since that
-    /// would make the bundle non-reproducible for identical source,
-    /// violating the project's determinism principle.
+    /// `generated.at` (§5.2) as [`read_bundle`] reads it from a bundle.
+    /// Extractors leave it `None`: `okf-generator` decides the value when
+    /// it writes the bundle, from the concept's fingerprint and its source
+    /// file's last commit (`docs/migration-okf-03.md`, D5).
     pub generated_at: Option<DateTime<Utc>>,
+    /// Digest of the concept's own source text, with whitespace collapsed
+    /// ([`digest::collapse_whitespace`]). `okf-analyzer` fills it in from
+    /// the file it read; it is part of the content fingerprint that decides
+    /// when `generated.at` moves (D5), so a change to a function body
+    /// counts even when its signature and calls stay the same. `None` for
+    /// concepts with no source text of their own (packages, DITA topics)
+    /// and for concepts read back from a bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
     /// The concept's trust and lifecycle keys (`generated`, `verified`,
     /// `status`, `superseded_by`, `stale_after`), as [`read_bundle`] reads
     /// them from a bundle. People and other tools manage these keys, not
@@ -616,6 +622,7 @@ mod disambiguate_tests {
             is_public: true,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }

@@ -515,6 +515,70 @@ fn standalone_binary_generate_dita_imports_topics_as_document_concepts() {
     assert!(stdout_of(&search).contains("DITA Document"));
 }
 
+/// A DITA topic's `shortdesc` becomes the concept's `description`, and an
+/// edited `shortdesc` reaches the bundle on the next `generate`, because
+/// okf-rs owns a description it wrote (`x-okf-rs-description-hash`) until a
+/// person edits it.
+#[test]
+fn an_edited_dita_shortdesc_reaches_the_bundle() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project = workspace.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+    let dita = workspace.path().join("dita");
+    fs::create_dir_all(&dita).unwrap();
+    let topic = |shortdesc: &str| {
+        format!(
+            "<topic id=\"install\"><title>Install</title><shortdesc>{shortdesc}</shortdesc><body/></topic>"
+        )
+    };
+    fs::write(dita.join("install.dita"), topic("How to install it.")).unwrap();
+    let dita_arg = dita.to_str().unwrap();
+    fn files_under(dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    let described = |text: &str| -> Vec<String> {
+        let mut files = Vec::new();
+        files_under(&project.join("knowledge"), &mut files);
+        files.retain(|content| content.contains(&format!("\ndescription: {text}\n")));
+        files
+    };
+
+    let generate = run(&project, &["generate", ".", "--dita", dita_arg]);
+    assert_success(&generate, &["generate --dita"]);
+    let files = described("How to install it.");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].contains("\nx-okf-rs-description-hash: sha256:"));
+
+    fs::write(
+        dita.join("install.dita"),
+        topic("How to install and configure it."),
+    )
+    .unwrap();
+    let fresh = run(
+        &project,
+        &["generate", ".", "--check-fresh", "--dita", dita_arg],
+    );
+    assert!(!fresh.status.success(), "{}", stdout_of(&fresh));
+
+    let generate = run(&project, &["generate", ".", "--dita", dita_arg]);
+    assert_success(&generate, &["generate --dita (edited shortdesc)"]);
+    assert_eq!(described("How to install and configure it.").len(), 1);
+    assert!(described("How to install it.").is_empty());
+    let fresh = run(
+        &project,
+        &["generate", ".", "--check-fresh", "--dita", dita_arg],
+    );
+    assert_success(&fresh, &["generate --check-fresh --dita"]);
+}
+
 /// `okf-rs diff` compares two git refs' OKF concepts via disposable
 /// worktrees. Exercised against a small synthetic repo (rather than this
 /// project's own history) so the expected added/removed set is exact and
@@ -1506,11 +1570,15 @@ fn standalone_binary_generate_records_the_real_source_revision_in_a_git_repo() {
     assert_success(&generate, &["generate"]);
 
     let root_index = fs::read_to_string(project.join("knowledge/index.md")).unwrap();
+    // A revision of hex digits only could read as a number, so the YAML
+    // writer may quote it.
     assert!(
-        root_index.contains(&format!("source_revision: \"{head}\"")),
+        root_index.contains(&format!("\n  source_revision: {head}\n"))
+            || root_index.contains(&format!("\n  source_revision: '{head}'\n")),
         "expected the real HEAD ({head}) in the root index: {root_index}"
     );
-    assert!(root_index.contains("generator_name: \"okf-rs\""));
+    assert!(root_index.contains("\nx-okf-rs-generator:\n  name: okf-rs\n"));
+    assert!(root_index.starts_with("---\nokf_version: \"0.3\"\n"));
 }
 
 /// The regression test for the false-staleness risk `--check-fresh`'s own
