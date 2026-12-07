@@ -122,7 +122,7 @@ I recommend introducing a distinction between generator-managed fields and user-
 Metadata	Ownership	Generator behavior
 type	Generator	Update when necessary
 title	Generator	Update from source
-description	Shared	Preserve manual enrichment
+description	Shared	Preserve manual enrichment. A description okf-rs wrote follows the source until a person edits it (x-okf-rs-description-hash)
 generated	Generator	Update according to D5
 verified	User/process	Always preserve
 status	Shared	Preserve lifecycle decisions
@@ -131,6 +131,7 @@ stale_after	User/process	Preserve
 x-okf-rs-source	Generator	Update from source
 x-okf-rs-relationships	Generator	Regenerate
 x-okf-rs-visibility	Generator	Regenerate
+x-okf-rs-description-hash	Generator	Written while the description is okf-rs's
 Unknown x-* fields	User/other producers	Preserve
 
 Recommended implementation: merge-based generation
@@ -185,6 +186,8 @@ I would require these tests before merging the generator changes:
 Apply the same preservation logic to the root index.md, especially title, description, license and unknown extension fields.
 
 My decision: DO NOT introduce native v0.3 generation until merge-based preservation is implemented.
+
+Description ownership (decided 2026-12-07). The source can give a description: generate --dita fills it from each topic's shortdesc. Keeping every existing description would freeze it after the first run, so an edited shortdesc would never reach the bundle. So okf-rs records the hash of each description it writes in x-okf-rs-description-hash. While the description still matches that hash, it is okf-rs's: a newer description from the source replaces it, and without one it stays (a plain generate after --enrich). A description that equals the source's also counts as okf-rs's, which covers bundles from okf-rs 0.8, written before the hash. Any other description is a person's: it is kept as it is, and the hash is removed. --enrich still fills only a missing description.
 4. D6 — Concept retirement and movement
 Decision required
 This is an important point to resolve before implementing generation and deletion handling.
@@ -550,7 +553,7 @@ D7	Validator	Separate conformance and quality	GO
 D8	General consumer	Separate Milestone B	GO
 D9	Specification source	New official repository, pinned SHA	GO
 D10	v0.2 output mode	Do not maintain a separate generator mode	GO
-D11	v0.2 compatibility	None: v0.3 is the only supported format; no migrate command, no v0.2 reader or path fallback; users regenerate	GO
+D11	v0.2 compatibility	None: v0.3 is the only supported format; no migrate command, no v0.2 reader or path fallback; users regenerate. A newer or malformed declared version is read as v0.3 with a warning	GO
 D12	User metadata on regeneration	Carry over what is safe and unambiguous; detect every problem before writing and stop; build in staging, validate, then replace; never overwrite a hand-edited body (body hash guard)	GO
 
 11. What I would implement first
@@ -618,6 +621,10 @@ A bundle without a declared version is treated as v0.3 only if both of these hol
 - It passes the v0.3 conformance rules.
 - It contains no file written by okf-rs 0.8 or earlier, as recognized from generated.by.
 Otherwise it is rejected. Existing okf-rs 0.8 bundles declare v0.2, so normal bundle-reading commands reject them, even when their root index was removed or edited. Explicit tests cover each case.
+
+A bundle that declares a version newer than 0.3 is read, with a warning (decided 2026-12-06). So is a bundle whose okf_version is not a <major>.<minor> version, such as "v3" or "0.3.1" (decided 2026-12-06). OKF §12 says that a consumer that does not know the declared version SHOULD try best-effort consumption and SHOULD NOT refuse the bundle. okf-rs reads such a bundle with the v0.3 rules. Every command that opens it warns that it was read as OKF 0.3. For a newer version, the warning also recommends upgrading okf-rs. The command then runs as usual. MCP returns the same warning with its results, and validate reports it as a conformance warning, so it never fails a run. Versions are compared as numbers (0.10 is newer than 0.3).
+
+Two cases are still rejected: a bundle that declares a version older than 0.3, and a bundle that contains files written by okf-rs 0.8 or earlier, as for a bundle without a declared version. So an okf-rs 0.8 bundle whose root index was edited is never read as v0.3.
 
 13. D12 — User-managed metadata on regeneration
 Decided 2026-12-04
@@ -689,3 +696,5 @@ Change log
 - 2026-12-04: added D11 and D12. Edited D3's transition note, the phase lists, the critical dependency rule, the decision register and PRs 1–3 to match. Removed the "Implement v0.2 path fallback" task.
 - 2026-12-04: recorded the answers to the rev 4 review. Covers stopping before writing, staging and replacement, the per-file legacy key list, tombstone conditions, the rule for bundles without a declared version, and the upgrade test requirements.
 - 2026-12-04: added the body hash guard to D12, and kept rename detection in PR 4 for regular runs.
+- 2026-12-06: D11 now reads a bundle that declares a version newer than 0.3, or a malformed version, with a warning instead of refusing it, as OKF §12 asks. A bundle with okf-rs 0.8 files is still rejected. Edited the register entry and the plan's D11 rules, declared-version tests and Appendix B.2 to match.
+- 2026-12-07: D4 description ownership: a description okf-rs wrote, recorded by x-okf-rs-description-hash, follows the source (a DITA shortdesc) until a person edits it.

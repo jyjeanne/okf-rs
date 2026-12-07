@@ -117,7 +117,16 @@ fn regenerate_once(
         .with_context(|| format!("failed to scan {}", project_root.display()))?;
     let (result, stats) = okf_analyzer::analyze_with_cache(&project, cache)?;
     let source_revision = okf_core::git::head_revision(project_root);
-    okf_generator::write_bundle(&result.concepts, bundle_output, source_revision.as_deref())?;
+    let clock = okf_core::git::ChangeClock::starting_now(project_root);
+    okf_generator::write_bundle(
+        &result.concepts,
+        bundle_output,
+        &okf_generator::WriteOptions {
+            source_revision: source_revision.as_deref(),
+            clock: &clock,
+            discard_body_edits: false,
+        },
+    )?;
     cache.save(cache_path)?;
 
     let ids: BTreeSet<String> = result.concepts.iter().map(|c| c.id.clone()).collect();

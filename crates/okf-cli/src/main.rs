@@ -171,6 +171,13 @@ enum Command {
         /// as spurious drift.
         #[arg(long)]
         check_fresh: bool,
+        /// Overwrite the bodies of generated files that were edited by
+        /// hand, instead of stopping. Without it, `generate` stops before
+        /// writing anything and lists each edited body, so nothing is lost
+        /// by accident. Move anything worth keeping into `description` or
+        /// an `x-` key first; each body this overwrites is listed.
+        #[arg(long, conflicts_with_all = ["check_determinism", "check_fresh"])]
+        discard_body_edits: bool,
     },
     /// Watch a project and keep its OKF bundle up to date as files change.
     /// Runs until interrupted (Ctrl+C). Regenerates once immediately, then
@@ -632,6 +639,7 @@ fn run(command: Command) -> Result<ExitCode> {
             warm_crate,
             warm_queries,
             check_fresh,
+            discard_body_edits,
         } => {
             if check_determinism && check_fresh {
                 anyhow::bail!(
@@ -694,6 +702,7 @@ fn run(command: Command) -> Result<ExitCode> {
                         api_key: enrich_api_key,
                     },
                     dita,
+                    discard_body_edits,
                 )
             }
         }
@@ -806,7 +815,17 @@ fn run(command: Command) -> Result<ExitCode> {
 /// what it was recorded against, so it's joined here rather than left to
 /// resolve against whatever directory the command happens to run from.
 fn resolve_bundle_arg(project_root: &std::path::Path, explicit: Option<PathBuf>) -> PathBuf {
-    okf_core::config::resolve_bundle(project_root, explicit)
+    let resolved = okf_core::config::resolve_bundle(project_root, explicit);
+    // The project root is canonical (`\\?\C:\...` on Windows), so the
+    // default bundle path is too. Messages name the bundle as the user
+    // would write it, so a path inside the current directory is made
+    // relative to it.
+    std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .ok()
+        .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(PathBuf::from))
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .unwrap_or(resolved)
 }
 
 fn cmd_init(
@@ -981,6 +1000,7 @@ fn cmd_generate(
     lsp: bool,
     enrich: EnrichArgs,
     dita: Option<PathBuf>,
+    discard_body_edits: bool,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
     let output = resolve_bundle_arg(&project.root, output);
@@ -1019,17 +1039,13 @@ fn cmd_generate(
         match resolve_enrich_config(enrich.base_url, enrich.model, enrich.api_key) {
             Ok(config) => {
                 let client = okf_enrich::EnrichClient::new(config);
-                // The bundle previously written to `output` (if any), read
-                // before `write_bundle` below overwrites it — a concept
-                // whose id already carries a description there (human-
-                // written, or from an earlier `--enrich` run) is reused
-                // instead of re-queried, since a fresh `analyze` never
-                // carries descriptions forward on its own.
-                let previous = if output.is_dir() {
-                    okf_parser::read_bundle(&output)?
-                } else {
-                    Vec::new()
-                };
+                // The descriptions already in `output` (human-written, or
+                // from an earlier `--enrich` run), read the way
+                // `write_bundle` reads them, so this works over any bundle,
+                // an OKF 0.2 one included (G12). A concept that already has
+                // one is never re-queried: `write_bundle` would keep the
+                // existing description anyway.
+                let previous = okf_generator::existing_descriptions(&output)?;
                 match okf_enrich::enrich_missing_descriptions(
                     &client,
                     &mut result.concepts,
@@ -1052,10 +1068,27 @@ fn cmd_generate(
     };
 
     let source_revision = okf_core::git::head_revision(&project.root);
-    let written =
-        okf_generator::write_bundle(&result.concepts, &output, source_revision.as_deref())?;
+    let clock = okf_core::git::ChangeClock::starting_now(&project.root);
+    let written = okf_generator::write_bundle(
+        &result.concepts,
+        &output,
+        &okf_generator::WriteOptions {
+            source_revision: source_revision.as_deref(),
+            clock: &clock,
+            discard_body_edits,
+        },
+    )?;
+    // Only after the new bundle is in place (D12 rule 5): a failed run
+    // leaves the cache as it was.
     if !no_cache {
         cache.save(&cache_path)?;
+    }
+
+    if written.restored {
+        println!(
+            "Restored {} first: an earlier `okf-rs generate` was interrupted while replacing it",
+            output.display()
+        );
     }
 
     let mut by_kind: BTreeMap<ConceptKind, usize> = BTreeMap::new();
@@ -1074,6 +1107,20 @@ fn cmd_generate(
             "Removed {} stale file(s) left by concepts that no longer exist",
             written.removed
         );
+    }
+    if !written.discarded_bodies.is_empty() {
+        println!(
+            "Overwrote {} hand-edited bod{} (--discard-body-edits):",
+            written.discarded_bodies.len(),
+            if written.discarded_bodies.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        );
+        for file in &written.discarded_bodies {
+            println!("  {}", output.join(file).display());
+        }
     }
     if let Some(enrich_stats) = enrich_stats {
         println!(
@@ -1134,6 +1181,9 @@ fn cmd_check_determinism(
     warmup: Option<okf_analyzer::CrateWarmup>,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
+    // One clock for every run, so a concept in a file with uncommitted
+    // changes gets the same `generated.at` in each (D5).
+    let clock = okf_core::git::ChangeClock::starting_now(&project.root);
 
     let mut runs = Vec::new();
     let mut concept_count = 0usize;
@@ -1152,8 +1202,16 @@ fn cmd_check_determinism(
         let dir = ScratchDir::new(&format!("determinism-run{}", i + 1));
         // No source_revision: this is a throwaway comparison between
         // independent in-process analyses, not a real generate -- see
-        // write_bundle's docs.
-        okf_generator::write_bundle(&result.concepts, dir.path(), None)?;
+        // `WriteOptions::source_revision`.
+        okf_generator::write_bundle(
+            &result.concepts,
+            dir.path(),
+            &okf_generator::WriteOptions {
+                source_revision: None,
+                clock: &clock,
+                discard_body_edits: false,
+            },
+        )?;
         concept_count = result.concepts.len();
         runs.push(dir);
     }
@@ -1251,6 +1309,13 @@ fn cmd_check_fresh(
             existing.display()
         );
     }
+    if okf_parser::version::is_legacy_bundle(&existing)? {
+        println!(
+            "{} is stale: it is an OKF 0.2 bundle. Run `okf-rs generate` to rewrite it as OKF 0.3.",
+            existing.display()
+        );
+        return Ok(ExitCode::FAILURE);
+    }
 
     let mut cache = okf_analyzer::AnalysisCache::default();
     let (mut result, _) = okf_analyzer::analyze_with_cache_lsp(&project, &mut cache, lsp)?;
@@ -1261,12 +1326,32 @@ fn cmd_check_fresh(
         result.concepts.extend(concepts);
     }
 
+    // Regenerate over a copy of the bundle, so the merge keeps what people
+    // added and `generated.at` is kept for unchanged concepts, exactly as
+    // a real `generate` would (D5): only real drift shows up in the diff.
     let fresh = ScratchDir::new("check-fresh");
+    copy_tree(&existing, fresh.path())?;
+    let clock = okf_core::git::ChangeClock::starting_now(&project.root);
     // No source_revision here either: `diff_dirs` already normalizes it
     // out of the root index.md comparison below (see its own docs for
     // why), so what's passed on this side is moot -- `None` avoids an
     // unnecessary git shell-out for a throwaway write.
-    okf_generator::write_bundle(&result.concepts, fresh.path(), None)?;
+    okf_generator::write_bundle(
+        &result.concepts,
+        fresh.path(),
+        &okf_generator::WriteOptions {
+            source_revision: None,
+            clock: &clock,
+            discard_body_edits: false,
+        },
+    )
+    .map_err(
+        |error| match error.downcast::<okf_generator::RegenerationBlocked>() {
+            // Name the user's bundle, not the scratch copy.
+            Ok(blocked) => blocked.shown_as(&existing.display().to_string()).into(),
+            Err(error) => error,
+        },
+    )?;
 
     let diffs = diff_dirs(
         &existing,
@@ -1296,6 +1381,26 @@ fn cmd_check_fresh(
         }
         Ok(ExitCode::FAILURE)
     }
+}
+
+/// Copies the directory tree at `from` to `to`, which must not exist yet.
+/// Symbolic links are not followed and not copied: `write_bundle` keeps
+/// them unchanged, so they can't make a bundle stale, and [`collect_files`]
+/// skips them on both sides.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// A throwaway directory under the OS temp dir, removed on drop whether
@@ -1382,7 +1487,12 @@ fn collect_files(
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            // Never okf-rs's output, and `copy_tree` doesn't copy them.
+            continue;
+        }
+        if file_type.is_dir() {
             collect_files(root, &path, out)?;
         } else {
             let relative = path
@@ -1402,7 +1512,8 @@ fn collect_files(
     Ok(())
 }
 
-/// Strips a `source_revision: ...` line from the bundle-root `index.md`'s
+/// Strips the `source_revision: ...` line (inside `x-okf-rs-generator`)
+/// from the bundle-root `index.md`'s
 /// frontmatter before `diff_dirs` compares it, both for
 /// `--check-determinism` (comparing two in-process analyses of the same
 /// `HEAD` — harmless either way, since both sides would agree regardless)
@@ -1411,16 +1522,15 @@ fn collect_files(
 /// without this, a commit that moves `HEAD` without touching the analyzed
 /// source tree at all (a README edit, say) would make `--check-fresh`
 /// report false staleness purely from this one line differing, never
-/// from real content drift — see `okf-generator::write_root_index`'s own
-/// docs for the fuller reasoning. Line-based rather than a full
-/// YAML-aware strip, since this only ever needs to recognize the exact
-/// shape `write_root_index` itself writes.
+/// from real content drift — see `okf-generator::render_root_index`'s own
+/// docs. Line-based rather than a full YAML-aware strip, since this only
+/// ever needs to recognize the exact shape `render_root_index` writes.
 fn strip_source_revision_line(content: &[u8]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(content) else {
         return content.to_vec();
     };
     text.lines()
-        .filter(|line| !line.starts_with("source_revision:"))
+        .filter(|line| !line.trim_start().starts_with("source_revision:"))
         .collect::<Vec<_>>()
         .join("\n")
         .into_bytes()
@@ -2601,6 +2711,33 @@ mod determinism_tests {
     }
 
     #[test]
+    fn diff_dirs_skips_symbolic_links() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::write(a.path().join("f.md"), "same\n").unwrap();
+        fs::write(b.path().join("f.md"), "same\n").unwrap();
+        // A link on one side only, and a dangling one.
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(a.path().join("f.md"), a.path().join("logo.png"))
+            .and_then(|()| std::os::unix::fs::symlink("missing", a.path().join("gone.png")))
+            .is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(a.path().join("f.md"), a.path().join("logo.png"))
+                .and_then(|()| {
+                    std::os::windows::fs::symlink_file("missing", a.path().join("gone.png"))
+                })
+                .is_ok();
+        if !linked {
+            return;
+        }
+        assert_eq!(
+            diff_dirs(a.path(), b.path(), "run 1", "run 2").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn diff_dirs_reports_a_file_present_on_only_one_side() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
@@ -2650,21 +2787,21 @@ mod determinism_tests {
 
     #[test]
     fn strip_source_revision_line_removes_only_that_line() {
-        let input = b"---\nokf_version: \"0.2\"\ngenerator_name: \"okf-rs\"\ngenerator_version: \"0.4.0\"\nsource_revision: \"abc123\"\n---\n\n# Knowledge Base\n";
+        let input = b"---\nokf_version: \"0.3\"\nx-okf-rs-generator:\n  name: okf-rs\n  version: 0.9.0\n  source_revision: abc123\nx-okf-rs-body-hash: sha256:00\n---\n\n# Knowledge Base\n";
         let stripped = strip_source_revision_line(input);
         let stripped = String::from_utf8(stripped).unwrap();
         assert!(!stripped.contains("source_revision"));
-        assert!(stripped.contains("generator_version: \"0.4.0\""));
+        assert!(stripped.contains("\n  version: 0.9.0\nx-okf-rs-body-hash: sha256:00\n"));
         assert!(stripped.contains("# Knowledge Base"));
     }
 
     #[test]
     fn strip_source_revision_line_is_a_no_op_without_one() {
-        let input = b"---\nokf_version: \"0.2\"\n---\n\n# Knowledge Base\n";
+        let input = b"---\nokf_version: \"0.3\"\n---\n\n# Knowledge Base\n";
         let stripped = strip_source_revision_line(input);
         assert_eq!(
             String::from_utf8(stripped).unwrap(),
-            "---\nokf_version: \"0.2\"\n---\n\n# Knowledge Base"
+            "---\nokf_version: \"0.3\"\n---\n\n# Knowledge Base"
         );
     }
 
@@ -2679,12 +2816,12 @@ mod determinism_tests {
         let b = tempfile::tempdir().unwrap();
         fs::write(
             a.path().join("index.md"),
-            "---\nokf_version: \"0.2\"\ngenerator_name: \"okf-rs\"\ngenerator_version: \"0.4.0\"\nsource_revision: \"aaaaaaa\"\n---\n\n# Knowledge Base\n",
+            "---\nokf_version: \"0.3\"\nx-okf-rs-generator:\n  name: okf-rs\n  version: 0.9.0\n  source_revision: aaaaaaa\n---\n\n# Knowledge Base\n",
         )
         .unwrap();
         fs::write(
             b.path().join("index.md"),
-            "---\nokf_version: \"0.2\"\ngenerator_name: \"okf-rs\"\ngenerator_version: \"0.4.0\"\nsource_revision: \"bbbbbbb\"\n---\n\n# Knowledge Base\n",
+            "---\nokf_version: \"0.3\"\nx-okf-rs-generator:\n  name: okf-rs\n  version: 0.9.0\n  source_revision: bbbbbbb\n---\n\n# Knowledge Base\n",
         )
         .unwrap();
 

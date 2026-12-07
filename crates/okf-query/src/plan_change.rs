@@ -620,6 +620,7 @@ mod tests {
             is_public,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }

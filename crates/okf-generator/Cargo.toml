@@ -9,6 +9,8 @@ description = "OKF bundle writer for okf-rs"
 [dependencies]
 okf-parser.workspace = true
 okf-render.workspace = true
+okf-core.workspace = true
+walkdir.workspace = true
 anyhow.workspace = true
 serde_yaml.workspace = true
 serde.workspace = true

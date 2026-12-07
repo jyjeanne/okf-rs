@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Shared OKF concept/relationship data model for okf-rs"
 
 [dependencies]
+sha2.workspace = true
 serde.workspace = true
 chrono.workspace = true
 anyhow.workspace = true

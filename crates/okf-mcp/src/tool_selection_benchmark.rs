@@ -291,60 +291,60 @@ pub fn fixture_bundle_try() -> anyhow::Result<tempfile::TempDir> {
 
     write(
         "packages/pkg-a.md",
-        "---\ntype: Rust Package\ntitle: pkg-a\nresource: pkg-a/Cargo.toml\n---\n\nbody\n",
+        "---\ntype: Rust Package\ntitle: pkg-a\nx-okf-rs-source: pkg-a/Cargo.toml\n---\n\nbody\n",
     )?;
     write(
         "packages/pkg-b.md",
-        "---\ntype: Rust Package\ntitle: pkg-b\nresource: pkg-b/Cargo.toml\n---\n\nbody\n",
+        "---\ntype: Rust Package\ntitle: pkg-b\nx-okf-rs-source: pkg-b/Cargo.toml\n---\n\nbody\n",
     )?;
     write(
         "modules/pkg-a.md",
-        "---\ntype: Rust Module\ntitle: pkg-a\nresource: pkg-a/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/pkg-a\n---\n\nbody\n",
+        "---\ntype: Rust Module\ntitle: pkg-a\nx-okf-rs-source: pkg-a/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/pkg-a\n---\n\nbody\n",
     )?;
     write(
         "modules/pkg-b.md",
-        "---\ntype: Rust Module\ntitle: pkg-b\nresource: pkg-b/src/lib.rs#L1\nrelationships:\n  member_of:\n    - packages/pkg-b\n---\n\nbody\n",
+        "---\ntype: Rust Module\ntitle: pkg-b\nx-okf-rs-source: pkg-b/src/lib.rs#L1\nx-okf-rs-relationships:\n  member_of:\n    - packages/pkg-b\n---\n\nbody\n",
     )?;
 
     write(
         "functions/pkg-a/foo.md",
-        "---\ntype: Rust Function\ntitle: foo\nresource: pkg-a/src/lib.rs#L3\nrelationships:\n  calls:\n    - functions/pkg-b/bar\n---\n\nbody\n",
+        "---\ntype: Rust Function\ntitle: foo\nx-okf-rs-source: pkg-a/src/lib.rs#L3\nx-okf-rs-relationships:\n  calls:\n    - functions/pkg-b/bar\n---\n\nbody\n",
     )?;
     write(
         "functions/pkg-b/bar.md",
-        "---\ntype: Rust Function\ntitle: bar\nresource: pkg-b/src/lib.rs#L3\nrelationships:\n  called_by:\n    - functions/pkg-a/foo\n---\n\nbody\n",
+        "---\ntype: Rust Function\ntitle: bar\nx-okf-rs-source: pkg-b/src/lib.rs#L3\nx-okf-rs-relationships:\n  called_by:\n    - functions/pkg-a/foo\n---\n\nbody\n",
     )?;
 
     write(
         "functions/pkg-a/cyc_a.md",
-        "---\ntype: Rust Function\ntitle: cyc_a\nresource: pkg-a/src/cyc.rs#L1\nrelationships:\n  calls:\n    - functions/pkg-a/cyc_b\n---\n\nbody\n",
+        "---\ntype: Rust Function\ntitle: cyc_a\nx-okf-rs-source: pkg-a/src/cyc.rs#L1\nx-okf-rs-relationships:\n  calls:\n    - functions/pkg-a/cyc_b\n---\n\nbody\n",
     )?;
     write(
         "functions/pkg-a/cyc_b.md",
-        "---\ntype: Rust Function\ntitle: cyc_b\nresource: pkg-a/src/cyc.rs#L5\nrelationships:\n  calls:\n    - functions/pkg-a/cyc_a\n---\n\nbody\n",
+        "---\ntype: Rust Function\ntitle: cyc_b\nx-okf-rs-source: pkg-a/src/cyc.rs#L5\nx-okf-rs-relationships:\n  calls:\n    - functions/pkg-a/cyc_a\n---\n\nbody\n",
     )?;
 
     write(
         "functions/pkg-a/lonely.md",
-        "---\ntype: Rust Function\ntitle: lonely\nresource: pkg-a/src/lonely.rs#L1\n---\n\nbody\n",
+        "---\ntype: Rust Function\ntitle: lonely\nx-okf-rs-source: pkg-a/src/lonely.rs#L1\n---\n\nbody\n",
     )?;
 
     write(
         "classes/pkg-a/WidgetBuilder.md",
-        "---\ntype: Rust Class\ntitle: WidgetBuilder\nresource: pkg-a/src/widget.rs#L1\n---\n\nbody\n",
+        "---\ntype: Rust Class\ntitle: WidgetBuilder\nx-okf-rs-source: pkg-a/src/widget.rs#L1\n---\n\nbody\n",
     )?;
     write(
         "functions/pkg-a/WidgetBuilder/build.md",
-        "---\ntype: Rust Method\ntitle: build\nresource: pkg-a/src/widget.rs#L5\n---\n\nbody\n",
+        "---\ntype: Rust Method\ntitle: build\nx-okf-rs-source: pkg-a/src/widget.rs#L5\n---\n\nbody\n",
     )?;
 
     write(
         "classes/pkg-a/UserController.md",
-        "---\ntype: Rust Class\ntitle: UserController\nresource: pkg-a/src/controller.rs#L1\n---\n\nbody\n",
+        "---\ntype: Rust Class\ntitle: UserController\nx-okf-rs-source: pkg-a/src/controller.rs#L1\n---\n\nbody\n",
     )?;
     write(
         "functions/pkg-a/UserController/get_user.md",
-        "---\ntype: Rust Method\ntitle: get_user\nresource: pkg-a/src/controller.rs#L5\n---\n\nbody\n",
+        "---\ntype: Rust Method\ntitle: get_user\nx-okf-rs-source: pkg-a/src/controller.rs#L5\n---\n\nbody\n",
     )?;
 
     Ok(dir)

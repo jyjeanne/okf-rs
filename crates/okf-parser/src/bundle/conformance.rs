@@ -540,7 +540,15 @@ fn check_root_index(text: &str, context: &Context<'_>, out: &mut Out<'_>) {
     };
     if let Some(version) = values::present(mapping.get("okf_version")) {
         match version {
-            Value::String(text) if is_version(text) => {}
+            Value::String(text) if is_version(text) => {
+                if crate::version::parse_okf_version(text)
+                    .is_some_and(|parsed| parsed > crate::version::OKF_VERSION)
+                {
+                    out.warning(format!(
+                        "the bundle declares OKF {text}: okf-rs reads it as OKF 0.3, so fields or rules added after 0.3 may be missing or misread (§12)"
+                    ));
+                }
+            }
             Value::String(text) => out.warning(format!(
                 "`okf_version: {text}` is not a `<major>.<minor>` version such as \"0.3\" (§8.1, §12)"
             )),

@@ -122,9 +122,17 @@ A generated concept file — `knowledge/functions/src/Auth/verify_token.md` from
 ---
 type: Rust Method
 title: verify_token
-resource: src/main.rs#L4-L6
 generated:
-  by: okf-rs/0.1.0
+  by: okf-rs/0.9.0
+  at: "2026-11-15T12:00:00Z"
+x-okf-rs-source: src/main.rs#L4-L6
+x-okf-rs-fingerprint: sha256:4c1f…
+x-okf-rs-body-hash: sha256:9a07…
+x-okf-rs-relationships:
+  calls:
+  - target: functions/src/Auth/decode_jwt
+    resolved_by: tree-sitter
+    confidence: exact
 ---
 
 # Signature
@@ -138,15 +146,16 @@ generated:
 
 Just a markdown file. Open it in any editor, render it on GitHub, or point an AI coding agent at the `knowledge/` directory and let it follow the links.
 
-Alongside the human-readable `# Calls` section above, the frontmatter also carries a machine-readable `relationships` field — each target with `resolved_by` (`tree-sitter`, or the language server that resolved it with `--lsp`, e.g. `rust-analyzer`) and `confidence` (`exact`/`semantic`), so a reviewer or a tool can tell how an edge was produced without leaving the file:
+The bundle follows [OKF 0.3](docs/okf-spec/SPEC-v0.3.md), and the bundle-root `index.md` declares `okf_version: "0.3"`. `type`, `title` and `generated` are standard OKF keys. The keys okf-rs adds start with `x-okf-rs-`:
 
-```yaml
-relationships:
-  calls:
-  - target: functions/src/Auth/decode_jwt
-    resolved_by: tree-sitter
-    confidence: exact
-```
+- `x-okf-rs-source`: where the concept is defined, relative to the project root.
+- `x-okf-rs-relationships`: the machine-readable form of the `# Calls`/`# Imports`/... sections. Each target has `resolved_by` (`tree-sitter`, or the language server that resolved it with `--lsp`, e.g. `rust-analyzer`) and `confidence` (`exact`/`semantic`), so a reviewer or a tool can tell how an edge was produced without leaving the file.
+- `x-okf-rs-fingerprint`: a hash of the concept's content. `generated.at` changes only when it does: it is the last commit time of the source file, or the current time for a file with uncommitted changes (`SOURCE_DATE_EPOCH` replaces it).
+- `x-okf-rs-body-hash`: a hash of the body okf-rs wrote, so it can tell when someone edited it.
+- `x-okf-rs-description-hash`: a hash of the `description` okf-rs wrote, such as a DITA topic's `shortdesc` with `--dita`. While it matches, the description follows the source. Once someone edits it, it is theirs and is kept.
+- `x-okf-rs-visibility: private`, on concepts that aren't public.
+
+Regenerating keeps what people add. A `description`, `verified` events, `status`, any other key, and the comments next to them are copied into the new file byte for byte. If okf-rs can't keep something safely, for example a body edited by hand or frontmatter that isn't valid YAML, `generate` lists every such problem and changes nothing. `generate --discard-body-edits` lets it overwrite edited bodies.
 
 ## Tutorial: adding okf-rs to an existing codebase
 

@@ -327,29 +327,22 @@ pub struct EnrichStats {
 /// place, and never overwriting a description a concept already has,
 /// whether human-written or from an earlier enrichment run.
 ///
-/// `previous` is the concept set from a bundle previously written to the
-/// same output directory (an empty slice if there isn't one yet, e.g.
-/// `okf_parser::read_bundle` returning `Vec::new()` for a path that
-/// doesn't exist). Since `okf-rs generate` re-derives every concept from
-/// source on every run — descriptions never survive that re-derivation on
-/// their own, unlike the tree-sitter extraction its own cache speeds up
-/// — matching a concept's id against `previous`'s own already-enriched
-/// (or hand-written) description lets a second `--enrich` run skip a
-/// network call entirely for anything already described, rather than
-/// re-querying the whole bundle every time.
+/// `previous` maps concept ids to the descriptions already in the bundle
+/// at the output directory (`okf_generator::existing_descriptions`; empty
+/// when there's no bundle yet). Code extraction never produces a
+/// description (only a DITA `shortdesc` does, and such a concept already
+/// has one), so matching a concept's id against `previous` lets a second `--enrich`
+/// run skip a network call entirely for anything already described,
+/// rather than re-querying the whole bundle every time.
 pub fn enrich_missing_descriptions(
     client: &EnrichClient,
     concepts: &mut [Concept],
-    previous: &[Concept],
+    previous: &HashMap<String, String>,
 ) -> Result<EnrichStats> {
     let previous_by_id: HashMap<&str, &str> = previous
         .iter()
-        .filter_map(|c| {
-            c.description
-                .as_deref()
-                .filter(|d| !d.trim().is_empty())
-                .map(|d| (c.id.as_str(), d))
-        })
+        .filter(|(_, description)| !description.trim().is_empty())
+        .map(|(id, description)| (id.as_str(), description.as_str()))
         .collect();
 
     let mut stats = EnrichStats::default();
@@ -581,6 +574,7 @@ mod tests {
             is_public: true,
             generated_at: None,
             lifecycle: Default::default(),
+            source_digest: None,
             relationships: Vec::new(),
         }
     }
@@ -637,7 +631,7 @@ mod tests {
         let client = client_for(&server);
         let mut concepts = vec![function_concept("functions/f")];
 
-        let stats = enrich_missing_descriptions(&client, &mut concepts, &[]).unwrap();
+        let stats = enrich_missing_descriptions(&client, &mut concepts, &HashMap::new()).unwrap();
         assert_eq!(
             stats,
             EnrichStats {
@@ -656,7 +650,7 @@ mod tests {
         concept.description = Some("hand-written description".to_string());
         let mut concepts = vec![concept];
 
-        let stats = enrich_missing_descriptions(&client, &mut concepts, &[]).unwrap();
+        let stats = enrich_missing_descriptions(&client, &mut concepts, &HashMap::new()).unwrap();
         assert_eq!(
             stats,
             EnrichStats {
@@ -676,10 +670,12 @@ mod tests {
         let server = start_mock_server("should not be used");
         let client = client_for(&server);
         let mut concepts = vec![function_concept("functions/f")];
-        let mut previous = function_concept("functions/f");
-        previous.description = Some("from a prior --enrich run".to_string());
+        let previous = HashMap::from([(
+            "functions/f".to_string(),
+            "from a prior --enrich run".to_string(),
+        )]);
 
-        let stats = enrich_missing_descriptions(&client, &mut concepts, &[previous]).unwrap();
+        let stats = enrich_missing_descriptions(&client, &mut concepts, &previous).unwrap();
         assert_eq!(
             stats,
             EnrichStats {
@@ -702,7 +698,7 @@ mod tests {
         concept.kind = ConceptKind::Struct;
         let mut concepts = vec![concept];
 
-        let stats = enrich_missing_descriptions(&client, &mut concepts, &[]).unwrap();
+        let stats = enrich_missing_descriptions(&client, &mut concepts, &HashMap::new()).unwrap();
         assert_eq!(
             stats,
             EnrichStats {
@@ -718,14 +714,16 @@ mod tests {
     fn enrich_missing_descriptions_mixes_reused_and_generated_in_one_run() {
         let server = start_mock_server("freshly generated");
         let client = client_for(&server);
-        let mut previous = function_concept("functions/has_prior");
-        previous.description = Some("carried forward".to_string());
+        let previous = HashMap::from([(
+            "functions/has_prior".to_string(),
+            "carried forward".to_string(),
+        )]);
         let mut concepts = vec![
             function_concept("functions/has_prior"),
             function_concept("functions/new"),
         ];
 
-        let stats = enrich_missing_descriptions(&client, &mut concepts, &[previous]).unwrap();
+        let stats = enrich_missing_descriptions(&client, &mut concepts, &previous).unwrap();
         assert_eq!(
             stats,
             EnrichStats {

@@ -1,8 +1,8 @@
 ---
 type: Rust Function
 title: foo
-resource: src/lib.rs#L1
-relationships:
+x-okf-rs-source: src/lib.rs#L1
+x-okf-rs-relationships:
   calls:
     - target: functions/bar
       resolved_by: tree-sitter
