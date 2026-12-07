@@ -29,6 +29,12 @@ pub const BODY_HASH: &str = "x-okf-rs-body-hash";
 /// the source (a DITA `shortdesc`). Absent once a person edits it.
 pub const DESCRIPTION_HASH: &str = "x-okf-rs-description-hash";
 
+/// Marks a tombstone: the file of a concept that is gone from the source,
+/// kept with `status: deprecated` (D6). `renamed` when its source file was
+/// renamed and `superseded_by` names the concept's new file, `removed`
+/// otherwise. Readers leave tombstones out of the code model.
+pub const RETIRED: &str = "x-okf-rs-retired";
+
 /// Root `index.md` only: `{ name, version, source_revision }` of the okf-rs
 /// run that wrote the bundle.
 pub const GENERATOR: &str = "x-okf-rs-generator";

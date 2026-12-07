@@ -27,7 +27,8 @@ use std::path::Path;
 /// forms (plain/method/path). `extraction-4`: calls inside macro arguments.
 /// `extraction-5`: receiver hints honor `let`/pattern scoping, skip marker
 /// trait bounds, and give futures and associated types no type.
-const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+extraction-5");
+/// `extraction-6`: the line of the first syntax error.
+const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+extraction-6");
 
 /// A saved (or in-progress) cache, keyed by each file's project-relative
 /// path. Serializes with keys in sorted order (`BTreeMap`), so the cache
@@ -138,6 +139,7 @@ mod tests {
                 concepts: Vec::new(),
                 calls: Vec::new(),
                 types: Default::default(),
+                syntax_error: None,
             },
         );
         cache.save(&path).unwrap();

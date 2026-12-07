@@ -40,6 +40,8 @@ The bundle on disk is the contract between the write side (`generate`) and the r
 
 `generate` merges into the existing bundle instead of overwriting it (`docs/decisions.md`, D4 and D12). Keys and comments okf-rs doesn't own are kept byte for byte. Anything it can't keep safely (invalid YAML, an edited body, a file it didn't write) stops the run before anything is written. The new bundle is built in a staging directory and swapped in. The merge is in `crates/okf-generator/src/merge.rs`, the problem report in `problems.rs`, and the swap and its `OKF_RS_FAULT` hooks (debug builds only) in `swap.rs`.
 
+A concept missing from the scan becomes a tombstone (`status: deprecated`, `x-okf-rs-retired`) instead of being deleted (D6, `retire.rs`). Nothing is retired after a scan with a failed file, or when the bundle's `source_revision` isn't an ancestor of `HEAD`, and readers leave tombstones out (`okf_parser::bundle::is_tombstone`). `generate --prune` deletes them.
+
 Generation must be deterministic: the same source has to give byte-identical output whether or not the cache is used. okf-rs reads the wall clock only for `generated.at` of a concept whose content changed in a file with uncommitted changes. `SOURCE_DATE_EPOCH` replaces the clock, and committed files use their last commit time (D5). `okf-rs generate --check-determinism` tests this with one clock shared by all its runs.
 
 Design context: `docs/specification.md` (crate responsibilities), `docs/OKF_Agent_Integration_Spec_EN_v1.md` (the `plan-change` and versioned JSON output contracts used by agents), `ROADMAP.md`, and `docs/improvement-plan*.md`. `okf-server` is planned but not built.

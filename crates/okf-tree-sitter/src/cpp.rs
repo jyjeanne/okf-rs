@@ -259,6 +259,7 @@ pub fn extract(source: &str, relative_path: &str) -> Result<FileExtraction> {
         types: Default::default(),
         concepts: all,
         calls,
+        syntax_error: crate::common::first_syntax_error(tree.root_node()),
     })
 }
 

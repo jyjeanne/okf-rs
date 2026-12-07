@@ -213,6 +213,7 @@ Keys okf-rs adds use the `x-okf-rs-` prefix, which OKF reserves for extensions (
 - `x-okf-rs-fingerprint`: `sha256` over the concept's `type`, `title`, `description`, signature and source text with whitespace collapsed. Line numbers and relationships are left out, so moving code or gaining a caller isn't a change.
 - `x-okf-rs-body-hash`: `sha256` over the body okf-rs wrote, with line endings converted to LF (see [Regenerating](#regenerating-an-existing-bundle)).
 - `x-okf-rs-description-hash`: `sha256` over the `description` okf-rs wrote, only while the description is still that one (see [Regenerating](#regenerating-an-existing-bundle)).
+- `x-okf-rs-retired: renamed | removed`, only on a tombstone, the file of a concept that is gone from the source (see [Retiring concepts](#retiring-concepts)).
 
 `generated.at` is the time of the last meaningful change ([`decisions.md`](decisions.md), D5). When the fingerprint is unchanged, the existing `generated.at` is kept. Otherwise it is the committer date of the source file's last commit, if the file is tracked and has no uncommitted changes; else `SOURCE_DATE_EPOCH`, if set; else the current time, read once per run. So on a clean checkout `generate` never reads the clock, and its output is reproducible.
 
@@ -241,9 +242,30 @@ The new bundle is built in `.<name>.okf-rs-staging` next to the output, with eve
 
 While it works, `generate` holds a lock, `.<name>.okf-rs-lock` next to the output, so a second `generate` or `watch` on the same bundle stops at once. If a file in the bundle changes while the new one is being built, `generate` stops before the swap instead of dropping the change.
 
-Files okf-rs wrote in an earlier run for concepts that no longer exist are left out of the new bundle.
+#### Retiring concepts
 
-`generate --check-fresh` regenerates over a copy of the bundle with the same merge, so a hand-written description or `verified` event isn't drift, and reports an OKF 0.2 bundle as stale. `generate --check-determinism` uses one clock for all its runs.
+A concept that has a file in the bundle but is missing from the new scan isn't deleted. Its file becomes a tombstone ([`decisions.md`](decisions.md), D6), so the `verified` events and other keys people added survive the concept:
+
+- the frontmatter is kept, `type` and `title` included. It gets `status: deprecated`, which replaces any other `status`, and `x-okf-rs-retired`: `renamed` when its source file was renamed and the concept is found in the new file, with `superseded_by: /<new id>.md`; `removed` otherwise;
+- `x-okf-rs-source`, `x-okf-rs-relationships` and `x-okf-rs-fingerprint` are dropped. `generated.at` follows D5 for the source file: on a clean checkout, it is the time of the commit that last changed, deleted or renamed it;
+- the body becomes a short "Deprecated" note that names the source file, or links to the new concept. The body guard applies first: a body edited by hand stops the run, and `--discard-body-edits` overwrites it.
+
+okf-rs retires a concept only when it is sure the concept is gone:
+
+- **The scan is complete.** Every source file and package manifest was read and parsed without error. A file that can't be read, can't be analyzed or has a syntax error is named in a warning, and nothing is retired anywhere in that run.
+- **The history is known.** The root records the commit the bundle was generated from (`x-okf-rs-generator.source_revision`), and that commit is an ancestor of `HEAD`. After a branch switch or rewritten history, outside a git repository, or when the root records no commit, nothing is retired and `generate` warns. Renames are the ones `git diff --find-renames` reports between that commit and the working tree. A concept matches in the renamed file when it is the only one there with the same type and title, or, for a concept a file has only one of (its module), the only one with the same type. Concepts are never matched by similarity.
+- **The source file was scanned.** When it still exists but this run didn't scan it (excluded by `.gitignore`, or a DITA topic in a run without `--dita`), the file is left as it is, and `generate` lists it.
+
+A tombstone stays as it is on later runs. When its concept comes back, okf-rs regenerates the file and removes what retirement set: `x-okf-rs-retired`, the `superseded_by` of a `renamed` tombstone, and `status` while it says `deprecated`. A value a person set since is kept. The body guard applies to this rewrite too.
+
+`generate --prune` deletes the file of every concept that is gone, tombstones included, and lists each one. It needs a complete scan. Files okf-rs didn't write are never deleted.
+
+The upgrade from okf-rs 0.8 can't leave a file in the OKF 0.2 format, so it stops instead of leaving one alone. It stops on an incomplete scan, naming each file that failed, and on a concept whose source file still exists but isn't scanned, listing the files concerned. `--prune` deletes those. It finds a concept's source file from the 0.8 `resource` key. The 0.8 root stores the revision under a 0.8 key, so the upgrade has no ancestry check and no rename detection: every concept that is gone becomes a `removed` tombstone.
+
+Tombstones aren't concepts of the code model: `read_bundle` leaves them out, and so do `search`, `graph`, `explore`, `docs`, MCP and the per-kind indexes. The validator doesn't report them as orphans.
+
+
+`generate --check-fresh` regenerates over a copy of the bundle with the same merge and the same retirement rules, so a hand-written description or `verified` event isn't drift, and reports an OKF 0.2 bundle as stale. `generate --check-determinism` uses one clock for all its runs.
 
 ---
 

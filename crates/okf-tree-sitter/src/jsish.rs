@@ -208,5 +208,6 @@ pub fn extract(
         types: Default::default(),
         concepts: all,
         calls,
+        syntax_error: crate::common::first_syntax_error(tree.root_node()),
     })
 }
