@@ -1,0 +1,4 @@
+# Keep the snapshot byte-identical to upstream, so its recorded SHA-256 holds
+# on every checkout (core.autocrlf would otherwise convert it on Windows).
+SPEC-v0.3.md -text
+LICENSE.md -text
