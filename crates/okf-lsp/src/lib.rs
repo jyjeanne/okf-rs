@@ -568,11 +568,63 @@ fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Value> {
 }
 
 fn path_to_uri(path: &Path) -> String {
-    format!("file://{}", percent_encode(&path.display().to_string()))
+    format!("file://{}", percent_encode(&uri_path(path)))
 }
 
+/// The part of `path`'s `file://` URI after `file://`, before percent
+/// encoding. On Unix, the path itself.
+#[cfg(not(windows))]
+fn uri_path(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// The part of `path`'s `file://` URI after `file://`, before percent
+/// encoding: `C:\a\b` (also as `\\?\C:\a\b`, the form a canonicalized
+/// path takes) is `/C:/a/b`, and `\\server\share\a` is `server/share/a`,
+/// with the host as the URI's authority. A server refuses a URI with
+/// backslashes or a drive letter in its authority: rust-analyzer stops at
+/// `initialize`.
+#[cfg(windows)]
+fn uri_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let (verbatim, rest) = match text.strip_prefix(r"\\?\") {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    let share = if verbatim {
+        rest.strip_prefix(r"UNC\")
+    } else {
+        rest.strip_prefix(r"\\")
+    };
+    match share {
+        Some(share) => share.replace('\\', "/"),
+        None => {
+            let slashed = rest.replace('\\', "/");
+            if slashed.starts_with('/') {
+                slashed
+            } else {
+                format!("/{slashed}")
+            }
+        }
+    }
+}
+
+/// The decoded part of a `file://` URI after `file://`, in the form
+/// [`uri_path`] gives, with a Windows drive letter in lower case: servers
+/// differ in its case and in whether they encode the `:`.
 fn uri_to_path(uri: &str) -> String {
-    percent_decode(uri.strip_prefix("file://").unwrap_or(uri))
+    let mut path = percent_decode(uri.strip_prefix("file://").unwrap_or(uri));
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            path.replace_range(1..2, &(bytes[1] as char).to_ascii_lowercase().to_string());
+        }
+    }
+    path
 }
 
 /// Percent-encodes a path for inclusion in a `file://` URI, leaving `/`
@@ -617,9 +669,11 @@ fn percent_decode(s: &str) -> String {
 /// other project-relative path in okf-rs, e.g. `Concept::location`).
 fn relativize(project_root: &Path, uri: &str) -> String {
     let path = uri_to_path(uri);
-    Path::new(&path)
-        .strip_prefix(project_root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+    let root = uri_to_path(&path_to_uri(project_root));
+    let root = root.trim_end_matches('/');
+    path.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::to_string)
         .unwrap_or(path)
 }
 
@@ -765,6 +819,47 @@ mod tests {
             "the space in the path must be percent-encoded in the URI: {uri}"
         );
         assert_eq!(relativize(root, &uri), "src/lib.rs");
+    }
+
+    /// Windows paths become `file:///C:/...` URIs, which rust-analyzer
+    /// accepts, and the URIs a server sends back map to paths in the
+    /// project whatever the case of the drive letter or the encoding of
+    /// its `:`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_round_trip_through_file_uris() {
+        assert_eq!(
+            path_to_uri(Path::new(r"C:\Users\a b\src\lib.rs")),
+            "file:///C:/Users/a%20b/src/lib.rs"
+        );
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\C:\proj\src\lib.rs")),
+            "file:///C:/proj/src/lib.rs"
+        );
+        assert_eq!(
+            path_to_uri(Path::new(r"\\server\share\proj")),
+            "file://server/share/proj"
+        );
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\UNC\server\share\proj")),
+            "file://server/share/proj"
+        );
+        let root = Path::new(r"\\?\C:\proj");
+        for uri in [
+            "file:///C:/proj/src/lib.rs",
+            "file:///c%3A/proj/src/lib.rs",
+            "file:///c:/proj/src/lib.rs",
+        ] {
+            assert_eq!(relativize(root, uri), "src/lib.rs", "{uri}");
+        }
+        assert_eq!(
+            relativize(Path::new(r"C:\proj"), "file:///C:/other/lib.rs"),
+            "/c:/other/lib.rs"
+        );
+        assert_eq!(
+            relativize(Path::new(r"C:\proj"), "file:///C:/project/lib.rs"),
+            "/c:/project/lib.rs"
+        );
     }
 
     #[test]
@@ -1026,10 +1121,16 @@ mod tests {
         let character = source.lines().nth(1).unwrap().find("callee(").unwrap() as u32;
 
         // rust-analyzer needs a moment to index a freshly opened project;
-        // retry a few times rather than hard-coding a fixed sleep.
+        // retry a few times rather than hard-coding a fixed sleep. While
+        // it indexes, it can also answer `content modified` (-32801),
+        // which the LSP spec says to retry.
         let mut locations = Vec::new();
         for _ in 0..20 {
-            locations = client.definition(&uri, line, character).unwrap();
+            locations = match client.definition(&uri, line, character) {
+                Ok(found) => found,
+                Err(e) if e.to_string().contains("\"code\":-32801") => Vec::new(),
+                Err(e) => panic!("{e:#}"),
+            };
             if !locations.is_empty() {
                 break;
             }
