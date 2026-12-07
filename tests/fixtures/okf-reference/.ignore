@@ -1,0 +1,4 @@
+# Keeps these bundles out of okf-rs's own scan of this repository
+# (`okf-rs generate` honors `.ignore` files): acme_retail holds a Python
+# attester that okf-rs would otherwise extract as source code.
+*

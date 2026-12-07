@@ -545,6 +545,7 @@ mod tests {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }
@@ -888,6 +889,22 @@ mod tests {
             read_callee.relationships[0].resolver_version.as_deref(),
             Some("1.88.0")
         );
+    }
+
+    /// OKF v0.3 §3.1: `log.md` is reserved at every level, so a function
+    /// named `log` is written as `log-2.md`, and reads back as a concept.
+    #[test]
+    fn a_function_named_log_is_not_written_to_the_reserved_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = concept(ConceptKind::Function, "log", "log", "src/a.rs");
+        write_bundle(&[log], dir.path(), None).unwrap();
+
+        assert!(!dir.path().join("functions/log.md").exists());
+        assert!(dir.path().join("functions/log-2.md").exists());
+        let read_back = okf_parser::read_bundle(dir.path()).unwrap();
+        assert_eq!(read_back.len(), 1);
+        assert_eq!(read_back[0].id, "functions/log-2");
+        assert_eq!(read_back[0].name, "log");
     }
 
     #[test]

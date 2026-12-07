@@ -54,27 +54,21 @@ struct Fingerprint {
     latest_mtime: Option<SystemTime>,
 }
 
-/// Walks `bundle` the same way `okf_parser::read_bundle` does — via the
-/// same [`okf_parser::is_concept_file`] filter `read_bundle` itself uses,
-/// not a re-encoded copy of its two conditions that could silently drift
-/// out of sync with it — but only stats each file rather than reading it.
+/// Walks `bundle` the same way `okf_parser::read_bundle` does — with the
+/// same walker (`okf_parser::bundle::entries`, which skips dot entries and
+/// symbolic links) and the same [`okf_parser::is_concept_file`] filter, not
+/// a re-encoded copy that could silently drift out of sync with it — but
+/// only stats each file rather than reading it.
 fn fingerprint(bundle: &Path) -> Fingerprint {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     let mut latest_mtime: Option<SystemTime> = None;
 
-    for entry in walkdir::WalkDir::new(bundle)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
+    for file in okf_parser::bundle::entries(bundle).filter_map(Result::ok) {
+        if !okf_parser::is_concept_file(&file.path) {
             continue;
         }
-        let path = entry.path();
-        if !okf_parser::is_concept_file(path) {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = std::fs::metadata(&file.path) else {
             continue;
         };
         file_count += 1;

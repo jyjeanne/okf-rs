@@ -1092,6 +1092,7 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         });
     }
@@ -1431,6 +1432,7 @@ mod tests {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }

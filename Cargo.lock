@@ -1119,7 +1119,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
- "walkdir",
 ]
 
 [[package]]
@@ -1163,10 +1162,8 @@ dependencies = [
  "anyhow",
  "okf-parser",
  "serde",
- "serde_yaml",
  "tantivy",
  "tempfile",
- "walkdir",
 ]
 
 [[package]]
@@ -1197,11 +1194,9 @@ name = "okf-validator"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "chrono",
- "serde",
+ "okf-parser",
  "serde_yaml",
  "tempfile",
- "walkdir",
 ]
 
 [[package]]

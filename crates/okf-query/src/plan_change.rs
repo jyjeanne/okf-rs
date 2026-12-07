@@ -619,6 +619,7 @@ mod tests {
             tags: Vec::new(),
             is_public,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }

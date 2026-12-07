@@ -417,6 +417,43 @@ fn validate_ci_still_fails_on_an_orphan_warning() {
     );
 }
 
+/// A bundle okf-rs generates passes its own `validate --ci`, even when
+/// concept ids hold characters that end or change a Markdown link
+/// destination: a `#` (a Rust raw identifier), a space (a file name), and
+/// backticks and spaces (a Kotlin function name). The generator
+/// percent-encodes link targets, so every link reaches its concept.
+#[test]
+fn a_generated_bundle_with_unusual_names_validates() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project = workspace.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/lib.rs"),
+        "pub fn r#match() {}\npub fn caller() { r#match(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("src/my helper.py"),
+        "def helper():\n    return 1\n\ndef main():\n    return helper()\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("src/Spec.kt"),
+        "class Spec {\n    fun `returns true when empty`() {}\n}\n",
+    )
+    .unwrap();
+
+    let generate = run(&project, &["generate", "."]);
+    assert_success(&generate, &["generate"]);
+    let validate = run(&project, &["validate", "--ci"]);
+    assert_success(&validate, &["validate", "--ci"]);
+    assert!(
+        stdout_of(&validate).contains("no issues found"),
+        "{}",
+        stdout_of(&validate)
+    );
+}
+
 /// `okf-rs generate --dita` imports a DITA corpus as `Document` concepts,
 /// merged into the same bundle as concepts extracted from source — and,
 /// since export and import are the two halves of one converter, this

@@ -21,7 +21,6 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ignore.workspace = true
-walkdir.workspace = true
 # Only for the live half of the Phase E tool-selection benchmark
 # (`tool_selection_live`): an OpenAI-compatible /chat/completions client
 # with function-calling support, the same `ureq` (not reqwest+tokio, no

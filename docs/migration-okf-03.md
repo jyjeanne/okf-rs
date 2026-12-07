@@ -449,6 +449,15 @@ Changes to existing code:
   - unit tests for `declared` and `producer_version`;
   - round trips of the standard v0.3 fields, using hand-written fixtures.
 
+**Status (2026-12-04):** implemented on branch `okf-03/pr1-parsing-model`. `generate` writes byte-identical output to okf-rs 0.8.0 on this repository, and `search`, `graph`, `explore`, `coverage` and `validate` print the same results. Choices made during implementation:
+
+- `Lifecycle` also holds `generated` (`by`, and `at` as written), because the trust tier needs to tell an absent `generated.at` from a malformed one. `generated` without `by` is ignored (§11.2).
+- A malformed `generated.at` makes no event current. §5.3 doesn't cover it, and no event can be shown to be later than the content.
+- `path::resolve` decodes `%2F` as a separator and `%2E%2E` as `..`, so no spelling of a value can reach outside the root.
+- `read_bundle` no longer reads the v0.1 `timestamp` key (D11).
+- `log.md` is reserved at every level (§3.1), like `index.md`. A concept named `log` is now written to `log-2.md` instead of `log.md`, the same way a concept named `index` already was. This is the one change to generated output; it doesn't affect this repository.
+- Behavior changes for bundles that don't follow what okf-rs writes: `read_bundle`, `okf-search` and the `okf-mcp` fingerprint now skip dot files and dot directories and `log.md`, read a scalar `tags` as one tag, and treat an empty `title` or `description` as absent.
+
 ### PR 2 — Validator: v0.3 rules only, and the conformance/quality split (D7)
 
 | Check | Today | After |
@@ -478,6 +487,25 @@ Changes to existing code:
 
 - One fixture per row.
 - The upstream reference bundles (`bundles/ga4`, `bundles/stackoverflow`, `bundles/crypto_bitcoin`, `bundles/acme_retail`) pass `--conformance` with zero errors. If their license doesn't allow copying them, run them in an opt-in test.
+
+**Status (2026-12-04):** implemented on branch `okf-03/pr2-validator`. The four reference bundles are copied byte for byte into `tests/fixtures/okf-reference/`, which their license allows, and they have no conformance issue at all. Their only findings are three quality warnings for redundant links in `stackoverflow`. The bundle okf-rs generates for this repository has no issue in any class, and the 0.8.0 fixtures from PR 0 have no error. Choices made during implementation:
+
+- An error in a file okf-rs wrote, and a warning in other files, applies only to findings that mean the bundle is broken: dangling links, links that leave the root, relationship targets, invalid provenance values and duplicate ids. Call symmetry, redundant links, orphans and a missing root `index.md` are warnings in every file.
+- A file counts as okf-rs's when `generated.by` is `okf-rs/<version>`. Index files have no `generated`, so the root and per-kind `index.md` count when the root `index.md` has `generator_name: okf-rs`. PR 3 moves this to the v0.3 key.
+- Duplicate `resource` values are compared only between concepts okf-rs wrote, because two hand-written concepts may describe the same resource. Duplicate ids are compared in every file.
+- A frontmatter block that is never closed is a conformance error, like one that doesn't parse.
+- A malformed root `okf_version` is a warning. Refusing a version is PR 3's `require_v03`.
+- An Attested Computation with no computation (no `computation` path that resolves and no fenced block in a `Computation` section) is a warning. The table didn't list it, but §10.3 requires one or the other.
+- `--ci` fails on a missing root `index.md` as well as on orphans, since both are now warnings.
+- The `ActorFormat` issue kind is gone. Actor findings are conformance warnings, and `--ci` doesn't select them.
+- Output lines name the class: `error[conformance]: <file>: <message>`.
+- The body parser that links, log dates and the `Computation` section share is `okf_parser::markdown`.
+- Generated link targets are now percent-encoded (`okf_parser::path::encode`, called from `okf_render::relative_link`), for both the Markdown bundle and the HTML site. Before, an id with a space, `#` or backtick (a Rust raw identifier `r#match`, a file named `my helper.py`, a Kotlin name in backticks) gave a link that Markdown readers cut short, and the new link parser reported it as dangling. This is the one change to generated output in PR 2. It doesn't affect this repository, whose ids have none of these characters.
+- A `.md` file that isn't UTF-8 is a conformance error only when it starts with a frontmatter block. Without one it is not a concept (§3.2), so it is a warning.
+- Redundant links: an in-page anchor or a link to the file itself is never redundant, `x.md#a` and `x.md#b` are different targets, assets are not checked, and each `## YYYY-MM-DD` date of a `log.md` is its own section.
+- Duplicate ids are compared only between concepts.
+- `validate` fails when its path isn't a directory or holds no `.md` file, instead of reporting a missing root `index.md`. `--ci` can't be combined with `--conformance`.
+- `RootMetadata::read` treats a root `index.md` that is a symbolic link as missing, as the walker does.
 
 ### PR 3 — v0.3 generation and the switch (D2–D5, D11, D12)
 

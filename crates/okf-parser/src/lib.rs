@@ -7,8 +7,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
-mod bundle;
-pub use bundle::{is_concept_file, read_bundle};
+pub mod bundle;
+pub mod frontmatter;
+pub mod lifecycle;
+pub mod markdown;
+pub mod path;
+pub mod timestamp;
+pub mod values;
+pub mod version;
+
+pub use bundle::{is_concept_file, read_bundle, RootMetadata};
+pub use lifecycle::{Lifecycle, Status, TrustTier};
 
 /// A programming language recognized by okf-rs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -452,6 +461,13 @@ pub struct Concept {
     /// would make the bundle non-reproducible for identical source,
     /// violating the project's determinism principle.
     pub generated_at: Option<DateTime<Utc>>,
+    /// The concept's trust and lifecycle keys (`generated`, `verified`,
+    /// `status`, `superseded_by`, `stale_after`), as [`read_bundle`] reads
+    /// them from a bundle. People and other tools manage these keys, not
+    /// okf-rs, so extractors leave this empty. Not serialized: the analysis
+    /// cache and JSON outputs don't carry it.
+    #[serde(skip)]
+    pub lifecycle: Lifecycle,
     pub relationships: Vec<Relationship>,
 }
 
@@ -550,13 +566,18 @@ impl Concept {
         // navigation page it's meant to be. Matched case-insensitively,
         // same as the duplicate-id check below, since ids become file
         // paths on filesystems that may not distinguish case either way.
+        //
+        // OKF v0.3 §3.1 reserves `log.md` the same way, at every level:
+        // producers MUST NOT use it for a concept, and readers (including
+        // `read_bundle`) never read one as a concept. So an id ending in
+        // `/log` (a function named `log` is common) gets the same bump.
         for concept in concepts.iter() {
-            if concept
-                .id
-                .rsplit('/')
-                .next()
-                .is_some_and(|last| last.eq_ignore_ascii_case("index"))
-            {
+            let last = concept.id.rsplit('/').next().unwrap_or(&concept.id);
+            let reserved = bundle::RESERVED_NAMES.iter().any(|name| {
+                name.strip_suffix(".md")
+                    .is_some_and(|stem| last.eq_ignore_ascii_case(stem))
+            });
+            if reserved {
                 seen.entry(concept.id.to_ascii_lowercase()).or_insert(1);
             }
         }
@@ -594,6 +615,7 @@ mod disambiguate_tests {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }
@@ -608,6 +630,32 @@ mod disambiguate_tests {
         let mut concepts = vec![concept("functions/HiArgs/index", "a.rs", 1)];
         Concept::disambiguate_ids(&mut concepts);
         assert_eq!(concepts[0].id, "functions/HiArgs/index-2");
+    }
+
+    /// OKF v0.3 §3.1 reserves `log.md` as well as `index.md`, so a
+    /// function named `log` must not be written to `log.md`, where every
+    /// reader would skip it.
+    #[test]
+    fn a_concept_named_log_is_bumped_to_avoid_the_reserved_log_file() {
+        let mut concepts = vec![
+            concept("functions/Logger/log", "a.rs", 1),
+            concept("functions/Logger/Log", "a.rs", 5),
+            concept("functions/Logger/log", "a.rs", 9),
+            concept("functions/Logger/logs", "a.rs", 12),
+            concept("functions/log", "b.rs", 1),
+        ];
+        Concept::disambiguate_ids(&mut concepts);
+        let ids: Vec<&str> = concepts.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "functions/Logger/log-2",
+                "functions/Logger/Log-3",
+                "functions/Logger/log-4",
+                "functions/Logger/logs",
+                "functions/log-2",
+            ]
+        );
     }
 
     #[test]

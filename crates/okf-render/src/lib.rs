@@ -33,10 +33,13 @@ pub fn group_by_kind_dir(concepts: &[Concept]) -> BTreeMap<&str, Vec<&Concept>> 
 /// `to_pseudo_id`, with `ext` appended (`"md"` for the Markdown bundle,
 /// `"html"` for the HTML site). Always correct (walks up to the bundle
 /// root and back down), though not always the shortest possible path.
+/// The target is percent-encoded ([`okf_parser::path::encode`]), so an id
+/// with a space, `#` or backtick (`r#match`, a file named `my helper.py`)
+/// is still one link to the right file.
 pub fn relative_link(from_pseudo_id: &str, to_pseudo_id: &str, ext: &str) -> String {
     let depth = from_pseudo_id.matches('/').count();
     let up = "../".repeat(depth);
-    format!("{up}{to_pseudo_id}.{ext}")
+    format!("{up}{}.{ext}", okf_parser::path::encode(to_pseudo_id))
 }
 
 /// A concept's own "Contains" members: a `Module`'s are every other
@@ -123,6 +126,7 @@ mod tests {
             tags: Vec::new(),
             is_public: true,
             generated_at: None,
+            lifecycle: Default::default(),
             relationships: Vec::new(),
         }
     }
@@ -150,6 +154,14 @@ mod tests {
         assert_eq!(
             relative_link("functions/auth/verify", "functions/auth/decode", "html"),
             "../../functions/auth/decode.html"
+        );
+        assert_eq!(
+            relative_link("modules/src/lib", "functions/src/r#match", "md"),
+            "../../functions/src/r%23match.md"
+        );
+        assert_eq!(
+            relative_link("index", "modules/src/my helper", "md"),
+            "modules/src/my%20helper.md"
         );
     }
 

@@ -1,33 +1,223 @@
-//! Reads a previously written OKF bundle back into [`Concept`]s — the
-//! reverse of `okf-generator::write_bundle`. Lets tools that need the full
-//! relationship-rich concept model (like `okf-graph`) work directly off a
-//! bundle on disk instead of re-analyzing the project from source.
+//! Reading an OKF bundle from disk (OKF v0.3 §3, §8).
+//!
+//! - [`walk`] lists the files of a bundle: it skips files and directories
+//!   whose names start with `.`, and never follows a symbolic link (§3.2).
+//! - [`classify`] sorts a file into a [`FileKind`].
+//! - [`RootMetadata`] holds the bundle-root `index.md` frontmatter (§8.1).
+//! - [`read_bundle`] reads every okf-rs concept back into a [`Concept`],
+//!   the reverse of `okf-generator::write_bundle`. It lets tools that need
+//!   the relationship model (like `okf-graph`) work from a bundle on disk
+//!   instead of re-analyzing the project.
 
+pub mod conformance;
+
+use crate::frontmatter::{self, Frontmatter};
+use crate::lifecycle::Lifecycle;
+use crate::{timestamp, values};
 use crate::{Concept, Confidence, Location, RelationKind, Relationship};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Whether `path` is a concept file [`read_bundle`] would actually parse:
-/// a `.md` file that isn't the reserved `index.md` navigation filename.
-/// Exposed so a caller that needs to know *which files* `read_bundle`
-/// would consider — without paying for a full parse of each one, e.g.
-/// `okf-mcp`'s bundle cache computing a cheap invalidation fingerprint —
-/// shares this one definition instead of re-encoding the same two
-/// conditions and silently drifting from it over time.
-pub fn is_concept_file(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()) != Some("md") {
-        return false;
-    }
-    path.file_name().and_then(|n| n.to_str()) != Some("index.md")
+/// The reserved file names (§3.1). They are never concepts, at any level.
+pub const RESERVED_NAMES: [&str; 2] = ["index.md", "log.md"];
+
+/// One file of a bundle, as found by [`walk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleFile {
+    /// The path from the bundle root, with `/` separators, e.g.
+    /// `functions/src/run.md`.
+    pub relative: String,
+    /// The path on disk.
+    pub path: PathBuf,
 }
 
-/// Walks `bundle_dir` and reconstructs every concept file's frontmatter
-/// (and, where present, its `# Signature` body section) into a [`Concept`].
-/// Skips `index.md` navigation pages, which carry no frontmatter, and any
-/// file whose frontmatter can't be parsed (malformed bundles are
-/// `okf-validator`'s job to flag, not this reader's).
+/// Lists the files of the bundle at `root`, sorted by relative path.
+///
+/// Files and directories whose names start with `.` are not part of the
+/// bundle (§3.2), so they are skipped. Symbolic links are never followed,
+/// so nothing outside the root is read; a symbolic link that stays inside
+/// the root is skipped too. The root itself may be a symbolic link.
+pub fn walk(root: &Path) -> Result<Vec<BundleFile>> {
+    let mut files = entries(root).collect::<Result<Vec<_>>>()?;
+    files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(files)
+}
+
+/// The files of the bundle at `root`, as [`walk`] finds them but unsorted
+/// and with errors per entry, for a caller that wants to skip unreadable
+/// entries.
+pub fn entries(root: &Path) -> impl Iterator<Item = Result<BundleFile>> + '_ {
+    walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+        })
+        .filter_map(move |entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return Some(Err(
+                        anyhow::Error::new(error).context("failed to walk bundle directory")
+                    ))
+                }
+            };
+            if !entry.file_type().is_file() {
+                return None;
+            }
+            let path = entry.into_path();
+            let relative = relative_path(root, &path);
+            Some(Ok(BundleFile { relative, path }))
+        })
+}
+
+/// `path` relative to `root`, with `/` between components whatever the
+/// platform's separator is.
+fn relative_path(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let mut text = String::new();
+    for component in relative.components() {
+        if !text.is_empty() {
+            text.push('/');
+        }
+        text.push_str(&component.as_os_str().to_string_lossy());
+    }
+    text
+}
+
+/// What a file of a bundle is (§3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    /// A `.md` file that isn't reserved and has frontmatter with a
+    /// non-empty `type` (§3.2).
+    Concept,
+    /// The bundle-root `index.md`, which may carry bundle metadata (§8.1).
+    RootIndex,
+    /// An `index.md` in a subdirectory (§8).
+    Index,
+    /// A `log.md`, at any level (§9).
+    Log,
+    /// A `.md` file that isn't reserved and isn't a concept: it has no
+    /// frontmatter, no `type`, or frontmatter that doesn't parse (§3.2).
+    NonConceptMarkdown,
+    /// A file whose name doesn't end in `.md` (§3.2).
+    Asset,
+}
+
+/// The kind of a file from its name alone. `None` for a `.md` file that
+/// isn't reserved: whether it is a concept depends on its frontmatter.
+pub fn kind_from_name(relative: &str) -> Option<FileKind> {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    if !name.ends_with(".md") {
+        return Some(FileKind::Asset);
+    }
+    match name {
+        "index.md" if relative == "index.md" => Some(FileKind::RootIndex),
+        "index.md" => Some(FileKind::Index),
+        "log.md" => Some(FileKind::Log),
+        _ => None,
+    }
+}
+
+/// The kind of the file at bundle-relative path `relative` with text
+/// `content` (§3). `content` is only looked at for a `.md` file that isn't
+/// reserved.
+pub fn classify(relative: &str, content: &str) -> FileKind {
+    if let Some(kind) = kind_from_name(relative) {
+        return kind;
+    }
+    match frontmatter::read(content) {
+        Some((mapping, _)) if concept_type(&mapping).is_some() => FileKind::Concept,
+        _ => FileKind::NonConceptMarkdown,
+    }
+}
+
+/// The `type` of a frontmatter mapping, when it is a non-empty string
+/// (§4.1). A mapping without one isn't a concept.
+pub fn concept_type(frontmatter: &serde_yaml::Mapping) -> Option<&str> {
+    values::string(frontmatter.get("type")).filter(|t| !t.trim().is_empty())
+}
+
+/// Whether `path` could be a concept file from its name alone: a `.md`
+/// file that isn't `index.md` or `log.md` (§3.1). Whether it is one
+/// depends on its frontmatter (see [`classify`]). [`read_bundle`] reads
+/// exactly these files, so a caller that needs to know which files it
+/// would look at without parsing them (such as `okf-mcp`'s cache
+/// fingerprint) shares this one definition.
+pub fn is_concept_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.ends_with(".md") && !RESERVED_NAMES.contains(&name)
+}
+
+/// The frontmatter of the bundle-root `index.md` (§8.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootMetadata {
+    /// `okf_version`, as written. See [`crate::version::declared`].
+    pub okf_version: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// An SPDX expression, or a path (§6.2) to a license file.
+    pub license: Option<String>,
+}
+
+impl RootMetadata {
+    /// Reads the bundle-root `index.md` of the bundle at `bundle_dir`.
+    /// Every field is empty when there is no root `index.md` or it has no
+    /// frontmatter. A root `index.md` that is a symbolic link counts as
+    /// missing, as it does for [`walk`]: it may point outside the bundle
+    /// root (§3.2, §11.2). Fails when the file can't be read, or its
+    /// frontmatter is unterminated or isn't a YAML mapping.
+    pub fn read(bundle_dir: &Path) -> Result<RootMetadata> {
+        let path = bundle_dir.join("index.md");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(RootMetadata::default());
+        }
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RootMetadata::default())
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()))
+            }
+        };
+        let yaml = match frontmatter::split(&content) {
+            Frontmatter::Missing => return Ok(RootMetadata::default()),
+            Frontmatter::Unterminated => anyhow::bail!(
+                "{}: the frontmatter has no closing `---` line",
+                path.display()
+            ),
+            Frontmatter::Block { yaml, .. } => yaml,
+        };
+        let mapping = frontmatter::mapping(yaml).with_context(|| format!("{}", path.display()))?;
+        Ok(RootMetadata::from_frontmatter(&mapping))
+    }
+
+    /// Reads the bundle metadata keys from a root `index.md` frontmatter
+    /// mapping. Empty values are absent (§11.2). A value that isn't a
+    /// string is kept in its YAML text form.
+    pub fn from_frontmatter(frontmatter: &serde_yaml::Mapping) -> RootMetadata {
+        let text = |key: &str| values::present(frontmatter.get(key)).map(values::display);
+        RootMetadata {
+            okf_version: text("okf_version"),
+            title: text("title"),
+            description: text("description"),
+            license: text("license"),
+        }
+    }
+}
+
+/// Walks `bundle_dir` and reads every okf-rs concept file back into a
+/// [`Concept`]: its frontmatter, its trust and lifecycle keys, and its
+/// `# Signature` body section where present.
+///
+/// Reads the files [`walk`] lists that [`is_concept_file`] accepts. Skips
+/// files without frontmatter, with frontmatter that doesn't parse, and
+/// concepts whose `type` isn't one okf-rs writes (`<Language> <Kind>`, such
+/// as a hand-written `Design Note`): telling a user about malformed files is
+/// `okf-validator`'s job, not this reader's.
 ///
 /// Some fields written by `okf-generator` aren't recoverable from a bundle
 /// alone and are filled in with best-effort placeholders: `qualified_name`
@@ -38,27 +228,16 @@ pub fn is_concept_file(path: &Path) -> bool {
 /// links that point outside the bundle (e.g. external imports).
 pub fn read_bundle(bundle_dir: &Path) -> Result<Vec<Concept>> {
     let mut concepts = Vec::new();
-    for entry in walkdir::WalkDir::new(bundle_dir) {
-        let entry = entry.context("failed to walk bundle directory")?;
-        if !entry.file_type().is_file() {
+    for file in walk(bundle_dir)? {
+        if !is_concept_file(&file.path) {
             continue;
         }
-        let path = entry.path();
-        if !is_concept_file(path) {
-            continue;
-        }
-        let relative = path
-            .strip_prefix(bundle_dir)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let id = relative
-            .strip_suffix(".md")
-            .unwrap_or(&relative)
-            .to_string();
-        // Normalize CRLF to LF, matching okf-validator/okf-search, so a
-        // bundle edited on Windows still has its frontmatter recognized.
-        let content = fs::read_to_string(path)
+        let relative = &file.relative;
+        let id = relative.strip_suffix(".md").unwrap_or(relative).to_string();
+        // Normalize CRLF to LF, so a bundle edited on Windows has its
+        // `# Signature` section recognized. The frontmatter reader accepts
+        // both line endings on its own.
+        let content = fs::read_to_string(&file.path)
             .with_context(|| format!("failed to read {relative}"))?
             .replace("\r\n", "\n");
         if let Some(concept) = parse_concept(id, &content) {
@@ -95,30 +274,17 @@ pub fn read_bundle(bundle_dir: &Path) -> Result<Vec<Concept>> {
 }
 
 fn parse_concept(id: String, content: &str) -> Option<Concept> {
-    let rest = content.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    let yaml = &rest[..end];
-    let body = &rest[end + 5..];
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
-    let mapping = value.as_mapping()?;
+    let (mapping, body) = frontmatter::read(content)?;
 
-    let type_ = mapping.get("type")?.as_str()?;
-    let (language, kind) = Concept::parse_frontmatter_type(type_)?;
+    let (language, kind) = Concept::parse_frontmatter_type(concept_type(&mapping)?)?;
 
-    let name = mapping
-        .get("title")
-        .and_then(|v| v.as_str())
+    let name = values::string(mapping.get("title"))
         .map(str::to_string)
         .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(&id).to_string());
 
-    let description = mapping
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let description = values::string(mapping.get("description")).map(str::to_string);
 
-    let location = mapping
-        .get("resource")
-        .and_then(|v| v.as_str())
+    let location = values::string(mapping.get("resource"))
         .and_then(Location::parse)
         .unwrap_or(Location {
             file: String::new(),
@@ -126,28 +292,18 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
             end_line: 0,
         });
 
-    let tags = mapping
-        .get("tags")
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let tags = values::tags(mapping.get("tags"));
 
-    let is_public = mapping.get("visibility").and_then(|v| v.as_str()) != Some("private");
+    let is_public = values::string(mapping.get("visibility")) != Some("private");
 
-    // OKF v0.2 records this under `generated.at` (spec §5.2); a v0.1
-    // bundle's flat `timestamp` is the sanctioned fallback (spec §13.1).
-    let generated_at = mapping
-        .get("generated")
-        .and_then(|v| v.as_mapping())
-        .and_then(|g| g.get("at"))
-        .or_else(|| mapping.get("timestamp"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let lifecycle = Lifecycle::from_frontmatter(&mapping);
+
+    // `generated.at` (§5.2), when it is a valid timestamp.
+    let generated_at = lifecycle
+        .generated
+        .as_ref()
+        .and_then(|generated| generated.at.as_ref())
+        .and_then(timestamp::Timestamp::instant);
 
     let relationships = mapping
         .get("relationships")
@@ -199,6 +355,7 @@ fn parse_concept(id: String, content: &str) -> Option<Concept> {
         tags,
         is_public,
         generated_at,
+        lifecycle,
         relationships,
     })
 }
@@ -259,6 +416,7 @@ fn parse_signature(body: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{ConceptKind, Language};
+    use chrono::Utc;
 
     fn write(dir: &Path, relative: &str, content: &str) {
         let path = dir.join(relative);
@@ -485,5 +643,367 @@ mod tests {
             .unwrap();
         assert_eq!(lsp_edge.confidence, Confidence::Semantic);
         assert_eq!(lsp_edge.resolver_version.as_deref(), Some("1.88.0"));
+    }
+
+    fn relatives(files: &[BundleFile]) -> Vec<&str> {
+        files.iter().map(|f| f.relative.as_str()).collect()
+    }
+
+    #[test]
+    fn walk_skips_dot_entries_and_lists_files_sorted_with_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "b/c.md", "x");
+        write(dir.path(), "a.md", "x");
+        write(dir.path(), "img.png", "x");
+        write(dir.path(), ".hidden.md", "x");
+        write(dir.path(), ".obsidian/workspace.md", "x");
+        write(dir.path(), "b/.draft/d.md", "x");
+        fs::create_dir_all(dir.path().join("empty")).unwrap();
+
+        let files = walk(dir.path()).unwrap();
+        assert_eq!(relatives(&files), ["a.md", "b/c.md", "img.png"]);
+        assert_eq!(files[1].path, dir.path().join("b").join("c.md"));
+    }
+
+    #[test]
+    fn walk_accepts_a_root_whose_own_name_starts_with_a_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".knowledge/a.md", "x");
+        let files = walk(&dir.path().join(".knowledge")).unwrap();
+        assert_eq!(relatives(&files), ["a.md"]);
+    }
+
+    /// §6.1, last row: a symbolic link to a file outside the root is not
+    /// followed, so the file is neither listed nor resolvable.
+    #[cfg(unix)]
+    #[test]
+    fn walk_does_not_follow_symbolic_links() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write(
+            outside.path(),
+            "secret.md",
+            "---\ntype: Rust Function\n---\n",
+        );
+        write(
+            outside.path(),
+            "dir/inner.md",
+            "---\ntype: Rust Function\n---\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a/b/c.md", "x");
+        symlink(
+            outside.path().join("secret.md"),
+            dir.path().join("a/b/link.md"),
+        )
+        .unwrap();
+        symlink(outside.path().join("dir"), dir.path().join("a/linked-dir")).unwrap();
+        symlink(dir.path().join("a/b/c.md"), dir.path().join("a/inside.md")).unwrap();
+
+        let files = walk(dir.path()).unwrap();
+        assert_eq!(relatives(&files), ["a/b/c.md"]);
+        let paths = crate::path::PathSet::new(files.into_iter().map(|f| f.relative));
+        assert_eq!(
+            crate::path::resolve("link.md", "a/b/c.md", &paths),
+            Some(crate::path::Resolved::Missing("a/b/link.md".to_string()))
+        );
+        assert!(read_bundle(dir.path()).unwrap().is_empty());
+    }
+
+    /// A root `index.md` that is a symbolic link is missing for
+    /// `RootMetadata::read`, as it is for the walker.
+    #[cfg(unix)]
+    #[test]
+    fn root_metadata_does_not_follow_a_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "index.md", "---\ntitle: Outside\n---\n");
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path().join("index.md"), dir.path().join("index.md")).unwrap();
+        assert_eq!(
+            RootMetadata::read(dir.path()).unwrap(),
+            RootMetadata::default()
+        );
+    }
+
+    #[test]
+    fn classifies_files_by_name_and_frontmatter() {
+        let concept = "---\ntype: Design Note\n---\nbody";
+        assert_eq!(classify("index.md", concept), FileKind::RootIndex);
+        assert_eq!(classify("a/index.md", concept), FileKind::Index);
+        assert_eq!(classify("log.md", concept), FileKind::Log);
+        assert_eq!(classify("a/b/log.md", concept), FileKind::Log);
+        assert_eq!(classify("a/note.md", concept), FileKind::Concept);
+        assert_eq!(classify("img.png", concept), FileKind::Asset);
+        assert_eq!(classify("a/data.md.bak", concept), FileKind::Asset);
+        assert_eq!(classify("myindex.md", concept), FileKind::Concept);
+        for content in [
+            "# README\n",
+            "---\ntitle: no type\n---\n",
+            "---\ntype: \"\"\n---\n",
+            "---\ntype: \"  \"\n---\n",
+            "---\ntype: null\n---\n",
+            "---\ntype: [a]\n---\n",
+            "---\ntype: [\n---\n",
+            "---\ntype: Note\n",
+        ] {
+            assert_eq!(
+                classify("README.md", content),
+                FileKind::NonConceptMarkdown,
+                "{content:?}"
+            );
+        }
+        assert_eq!(
+            classify("a.md", "---\r\ntype: Note\r\n---\r\n"),
+            FileKind::Concept
+        );
+    }
+
+    #[test]
+    fn concept_candidates_exclude_both_reserved_names() {
+        assert!(is_concept_file(Path::new("a/b.md")));
+        assert!(!is_concept_file(Path::new("a/index.md")));
+        assert!(!is_concept_file(Path::new("a/log.md")));
+        assert!(!is_concept_file(Path::new("log.md")));
+        assert!(!is_concept_file(Path::new("a/b.png")));
+    }
+
+    #[test]
+    fn reserved_files_are_never_read_as_concepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let concept = "---\ntype: Rust Function\ntitle: x\n---\n";
+        write(dir.path(), "index.md", concept);
+        write(dir.path(), "functions/index.md", concept);
+        write(dir.path(), "log.md", concept);
+        write(dir.path(), "functions/log.md", concept);
+        write(dir.path(), "functions/x.md", concept);
+        let concepts = read_bundle(dir.path()).unwrap();
+        let ids: Vec<&str> = concepts.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["functions/x"]);
+    }
+
+    #[test]
+    fn reads_root_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            RootMetadata::read(dir.path()).unwrap(),
+            RootMetadata::default()
+        );
+        write(
+            dir.path(),
+            "index.md",
+            "---\nokf_version: \"0.3\"\ntitle: Acme retail\ndescription: Sales and margin.\n# SPDX\nlicense: CC-BY-4.0\nx-acme-owner: data\n---\n# Index\n",
+        );
+        assert_eq!(
+            RootMetadata::read(dir.path()).unwrap(),
+            RootMetadata {
+                okf_version: Some("0.3".to_string()),
+                title: Some("Acme retail".to_string()),
+                description: Some("Sales and margin.".to_string()),
+                license: Some("CC-BY-4.0".to_string()),
+            }
+        );
+        write(
+            dir.path(),
+            "index.md",
+            "---\ntitle: \"\"\nlicense: /LICENSE.md\n---\n",
+        );
+        let metadata = RootMetadata::read(dir.path()).unwrap();
+        assert_eq!(metadata.title, None);
+        assert_eq!(metadata.license.as_deref(), Some("/LICENSE.md"));
+        write(dir.path(), "index.md", "---\n- not\n- a mapping\n---\n");
+        let error = format!("{:#}", RootMetadata::read(dir.path()).unwrap_err());
+        assert!(error.contains("not a YAML mapping"), "{error}");
+    }
+
+    /// Round trip of the standard v0.3 trust and lifecycle keys, written by
+    /// hand in the forms §5 and §11.2 allow.
+    #[test]
+    fn reads_the_v0_3_trust_and_lifecycle_keys() {
+        use crate::lifecycle::{Generated, Staleness, Verification};
+        use crate::timestamp::Timestamp;
+        use chrono::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "functions/a.md",
+            "---\r\ntype: Rust Function\r\ntitle: a\r\ntags: auth\r\ngenerated:\r\n  by: okf-rs/0.9.0\r\n  at: \"2026-06-30T12:00:00Z\"\r\n  x-acme-run: 7\r\nverified:\r\n  - { by: \"human:ahormati\", at: \"2026-07-01T09:00:00Z\" }\r\n  - { by: \"process:nightly\", at: 2026-06-01 }\r\n  - { by: \"team:x\" }\r\nstatus: deprecated\r\nsuperseded_by: /functions/b.md\r\nstale_after: 2026-09-23\r\nx-acme-owner: data\r\n---\r\n\r\n# Signature\r\n\r\n`fn a()`\r\n",
+        );
+        write(
+            dir.path(),
+            "functions/b.md",
+            "---\ntype: Rust Function\ntitle: b\nverified: { by: \"team:platform\", at: \"2026-07-01T00:00:00Z\" }\nstatus: Retired\nstale_after: someday\n---\n",
+        );
+        write(
+            dir.path(),
+            "functions/c.md",
+            "---\ntype: Rust Function\n---\n",
+        );
+
+        let concepts = read_bundle(dir.path()).unwrap();
+        assert_eq!(concepts.len(), 3);
+        let now = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let generated_at = Utc.with_ymd_and_hms(2026, 6, 30, 12, 0, 0).unwrap();
+
+        let a = &concepts[0];
+        assert_eq!(a.tags, ["auth"]);
+        assert_eq!(a.signature.as_deref(), Some("fn a()"));
+        assert_eq!(a.generated_at, Some(generated_at));
+        assert_eq!(
+            a.lifecycle.generated,
+            Some(Generated {
+                by: "okf-rs/0.9.0".to_string(),
+                at: Some(Timestamp::At(generated_at)),
+            })
+        );
+        assert_eq!(
+            a.lifecycle.verified,
+            [
+                Verification {
+                    by: "human:ahormati".to_string(),
+                    at: Timestamp::At(Utc.with_ymd_and_hms(2026, 7, 1, 9, 0, 0).unwrap()),
+                },
+                Verification {
+                    by: "process:nightly".to_string(),
+                    at: Timestamp::At(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()),
+                },
+            ]
+        );
+        assert_eq!(a.lifecycle.trust_tier(), crate::TrustTier::HumanReviewed);
+        assert_eq!(a.lifecycle.effective_status(), crate::Status::Deprecated);
+        assert_eq!(
+            a.lifecycle.superseded_by.as_deref(),
+            Some("/functions/b.md")
+        );
+        assert_eq!(a.lifecycle.staleness(now), Staleness::Fresh);
+
+        let b = &concepts[1];
+        assert_eq!(b.lifecycle.generated, None);
+        assert_eq!(b.lifecycle.trust_tier(), crate::TrustTier::MachineConfirmed);
+        assert_eq!(
+            b.lifecycle.effective_status(),
+            crate::Status::Other("Retired".to_string())
+        );
+        assert_eq!(b.lifecycle.staleness(now), Staleness::Malformed);
+        assert!(b.lifecycle.is_stale(now));
+
+        let c = &concepts[2];
+        assert_eq!(c.lifecycle, Lifecycle::default());
+        assert_eq!(c.lifecycle.trust_tier(), crate::TrustTier::Unverified);
+        assert_eq!(c.lifecycle.effective_status(), crate::Status::Stable);
+        assert!(!c.lifecycle.is_stale(now));
+    }
+
+    /// The bundle okf-rs 0.8.0 wrote, with the hand edits listed in
+    /// `tests/fixtures/upgrade-0.8/README.md`, reads into the model with
+    /// every edit visible.
+    #[test]
+    fn reads_the_hand_edits_of_the_okf_rs_0_8_fixture() {
+        use crate::lifecycle::Staleness;
+        use crate::timestamp::Timestamp;
+        use chrono::TimeZone;
+
+        let bundle = repo_root().join("tests/fixtures/upgrade-0.8/v08-edited");
+        let concepts = read_bundle(&bundle).unwrap();
+        // 12 okf-rs concepts. `notes/design.md` has the type `Design Note`,
+        // which isn't an okf-rs type, so `read_bundle` skips it.
+        assert_eq!(concepts.len(), 12);
+        let concept = |id: &str| concepts.iter().find(|c| c.id == id).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+
+        // E2: okf-rs 0.8 writes `generated.by` without `at`, so every
+        // valid event is current.
+        let parse_config = concept("functions/src/config/parse_config");
+        let generated = parse_config.lifecycle.generated.as_ref().unwrap();
+        assert_eq!(generated.by, "okf-rs/0.8.0");
+        assert_eq!(generated.at, None);
+        assert_eq!(
+            crate::version::producer_version(&generated.by),
+            Some(crate::version::ProducerVersion::new(0, 8, 0))
+        );
+        assert_eq!(parse_config.lifecycle.verified.len(), 2);
+        assert_eq!(
+            parse_config.lifecycle.trust_tier(),
+            crate::TrustTier::HumanReviewed
+        );
+        assert_eq!(
+            parse_config.lifecycle.effective_status(),
+            crate::Status::Stable
+        );
+        assert_eq!(
+            parse_config.lifecycle.stale_after,
+            Some(Timestamp::At(
+                Utc.with_ymd_and_hms(2027, 6, 30, 0, 0, 0).unwrap()
+            ))
+        );
+        assert_eq!(parse_config.lifecycle.staleness(now), Staleness::Fresh);
+        assert!(parse_config.description.is_some());
+
+        // E3
+        let legacy = concept("functions/src/config/parse_config_legacy");
+        assert_eq!(
+            legacy.lifecycle.effective_status(),
+            crate::Status::Deprecated
+        );
+        assert_eq!(
+            legacy.lifecycle.superseded_by.as_deref(),
+            Some("/functions/src/config/parse_config.md")
+        );
+        let paths =
+            crate::path::PathSet::new(walk(&bundle).unwrap().into_iter().map(|f| f.relative));
+        assert_eq!(
+            crate::path::resolve(
+                legacy.lifecycle.superseded_by.as_deref().unwrap(),
+                "functions/src/config/parse_config_legacy.md",
+                &paths
+            ),
+            Some(crate::path::Resolved::File(
+                "functions/src/config/parse_config.md".to_string()
+            ))
+        );
+
+        // E5: a `team:` event alone is machine-confirmed.
+        let log_start = concept("functions/src/legacy/log_start");
+        assert_eq!(
+            log_start.lifecycle.trust_tier(),
+            crate::TrustTier::MachineConfirmed
+        );
+
+        // Untouched concepts have only okf-rs's `generated`.
+        let run = concept("functions/src/run");
+        assert!(run.lifecycle.verified.is_empty());
+        assert_eq!(run.lifecycle.trust_tier(), crate::TrustTier::Unverified);
+
+        // E1
+        let root = RootMetadata::read(&bundle).unwrap();
+        assert_eq!(root.okf_version.as_deref(), Some("0.2"));
+        assert_eq!(
+            root.title.as_deref(),
+            Some("Upgrade fixture knowledge base")
+        );
+        assert_eq!(root.license.as_deref(), Some("MIT OR Apache-2.0"));
+
+        // E6: a hand-written note is a concept to OKF, though not to
+        // `read_bundle`.
+        let note = fs::read_to_string(bundle.join("notes/design.md")).unwrap();
+        assert_eq!(classify("notes/design.md", &note), FileKind::Concept);
+    }
+
+    /// The plain 0.8 bundle and the edited one hold the same okf-rs
+    /// concepts: the hand edits change only the keys people manage.
+    #[test]
+    fn the_okf_rs_0_8_fixtures_differ_only_in_managed_keys() {
+        let fixtures = repo_root().join("tests/fixtures/upgrade-0.8");
+        let plain = read_bundle(&fixtures.join("v08-plain")).unwrap();
+        let edited = read_bundle(&fixtures.join("v08-edited")).unwrap();
+        assert_eq!(plain.len(), edited.len());
+        for (plain, edited) in plain.iter().zip(&edited) {
+            assert_eq!(plain.id, edited.id);
+            assert_eq!(plain.relationships, edited.relationships);
+            assert_eq!(plain.location, edited.location);
+            assert_eq!(plain.signature, edited.signature);
+            assert_eq!(plain.lifecycle.generated, edited.lifecycle.generated);
+        }
     }
 }
