@@ -1424,7 +1424,11 @@ mod tests {
             "functions/a.md",
             "---\ntype: Rust Function\n---\n\n# Calls\n\n- [b](b.md)\n\n## Sub\n\n- [b](b.md)\n\n# Called by\n\n- [b](b.md)\n",
         );
-        write(dir.path(), "functions/b.md", "---\ntype: Rust Function\n---\n");
+        write(
+            dir.path(),
+            "functions/b.md",
+            "---\ntype: Rust Function\n---\n",
+        );
 
         let report = validate_bundle(dir.path()).unwrap();
         let redundant: Vec<&str> = report
