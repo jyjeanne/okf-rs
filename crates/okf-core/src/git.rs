@@ -234,6 +234,79 @@ fn committed_times(
     found
 }
 
+/// Whether `revision` is an ancestor of `HEAD` at `project_root` (a
+/// commit is its own ancestor). `None` when git can't tell: no
+/// repository, no `HEAD`, or a revision git doesn't know, such as one from
+/// rewritten or unfetched history. `generate` retires concepts only when
+/// this is `Some(true)` for the revision the bundle was generated from
+/// (`docs/migration-okf-03.md`, D6).
+pub fn is_ancestor(project_root: &Path, revision: &str) -> Option<bool> {
+    // An option-like revision would be read as a flag.
+    if revision.is_empty() || revision.starts_with('-') {
+        return None;
+    }
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", revision, "HEAD"])
+        .current_dir(project_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// The files renamed between `revision` and the working tree, as
+/// `old path -> new path`, both relative to `project_root`. A rename
+/// staged with `git mv` counts; a file moved without telling git doesn't,
+/// since git sees only the old path disappear. Renames git detects by
+/// content (`--find-renames`) count too. `None` when git can't answer.
+pub fn renamed_files(
+    project_root: &Path,
+    revision: &str,
+) -> Option<std::collections::HashMap<String, String>> {
+    if revision.is_empty() || revision.starts_with('-') {
+        return None;
+    }
+    let output = git_output(
+        project_root,
+        &[
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-ext-diff",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            "--relative",
+            revision,
+            "--",
+        ],
+    )?;
+    let mut renames = std::collections::HashMap::new();
+    let mut tokens = output.split('\0');
+    while let Some(status) = tokens.next() {
+        let status = status.trim_start_matches(['\n', '\r']);
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with('R') || status.starts_with('C') {
+            let (Some(from), Some(to)) = (tokens.next(), tokens.next()) else {
+                break;
+            };
+            if status.starts_with('R') {
+                renames.insert(from.to_string(), to.to_string());
+            }
+        } else {
+            tokens.next();
+        }
+    }
+    Some(renames)
+}
+
 /// The stdout of `git <args>` run in `dir`, when it succeeds.
 fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -373,6 +446,77 @@ mod tests {
     fn none_outside_a_git_repository() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(head_revision(dir.path()), None);
+        assert_eq!(is_ancestor(dir.path(), "HEAD"), None);
+        assert_eq!(renamed_files(dir.path(), "HEAD"), None);
+    }
+
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "okf-rs tests"]);
+        git(root, &["config", "user.email", "tests@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        dir
+    }
+
+    fn head(root: &Path) -> String {
+        head_revision(root).unwrap()
+    }
+
+    #[test]
+    fn ancestry_follows_the_history_of_head() {
+        let dir = repository();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "a\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "c1"]);
+        let first = head(root);
+        assert_eq!(is_ancestor(root, &first), Some(true));
+
+        git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(root.join("b.rs"), "b\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "side"]);
+        let side = head(root);
+        assert_eq!(is_ancestor(root, &first), Some(true));
+
+        git(root, &["checkout", "-q", "main"]);
+        assert_eq!(is_ancestor(root, &side), Some(false));
+        assert_eq!(
+            is_ancestor(root, "0123456789abcdef0123456789abcdef01234567"),
+            None
+        );
+        assert_eq!(is_ancestor(root, "--all"), None);
+    }
+
+    #[test]
+    fn renamed_files_include_staged_renames_relative_to_the_project() {
+        let dir = repository();
+        let root = dir.path();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let body = "pub fn one() {}\npub fn two() {}\npub fn three() {}\n";
+        std::fs::write(project.join("src/old.rs"), body).unwrap();
+        std::fs::write(project.join("src/moved.rs"), format!("{body}// moved\n")).unwrap();
+        std::fs::write(project.join("src/kept.rs"), "kept\n").unwrap();
+        std::fs::write(project.join("src/deleted.rs"), "deleted\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "c1"]);
+        let first = head(root);
+
+        // Committed rename.
+        git(&project, &["mv", "src/old.rs", "src/new.rs"]);
+        git(root, &["commit", "-q", "-m", "rename"]);
+        // Staged, not committed.
+        git(&project, &["mv", "src/moved.rs", "src/elsewhere.rs"]);
+        std::fs::remove_file(project.join("src/deleted.rs")).unwrap();
+
+        let renames = renamed_files(&project, &first).unwrap();
+        assert_eq!(renames.len(), 2, "{renames:?}");
+        assert_eq!(renames["src/old.rs"], "src/new.rs");
+        assert_eq!(renames["src/moved.rs"], "src/elsewhere.rs");
     }
 
     #[test]

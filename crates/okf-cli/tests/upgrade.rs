@@ -161,7 +161,7 @@ fn stderr(output: &Output) -> String {
 const PARSE_CONFIG: &str = "functions/src/config/parse_config.md";
 const PARSE_CONFIG_LEGACY: &str = "functions/src/config/parse_config_legacy.md";
 
-/// The okf-rs concept files of an upgraded bundle.
+/// The okf-rs concept files of an upgraded bundle, tombstones included.
 fn concept_files(scratch: &Scratch) -> Vec<(String, String)> {
     snapshot(&scratch.bundle())
         .into_iter()
@@ -172,6 +172,19 @@ fn concept_files(scratch: &Scratch) -> Vec<(String, String)> {
         })
         .map(|(relative, bytes)| (relative, String::from_utf8(bytes).unwrap()))
         .collect()
+}
+
+/// The concepts state B no longer has (see the fixture README).
+const REMOVED: [&str; 4] = [
+    "functions/src/config/normalize_key.md",
+    "functions/src/legacy/banner.md",
+    "functions/src/legacy/log_start.md",
+    "modules/src/legacy.md",
+];
+
+/// The frontmatter block of a bundle file, without the `---` lines.
+fn frontmatter(text: &str) -> &str {
+    &text[4..text[4..].find("\n---\n").unwrap() + 4]
 }
 
 /// U1, U2, U3: everything people added is kept byte for byte.
@@ -222,6 +235,14 @@ fn u4_u12_u18_the_upgrade_gives_a_valid_v03_bundle() {
                 );
             }
             assert!(
+                frontmatter.contains("\n  by: okf-rs/0.9"),
+                "{bundle}: {relative}"
+            );
+            if REMOVED.contains(&relative.as_str()) {
+                // A tombstone (U15).
+                continue;
+            }
+            assert!(
                 frontmatter.contains("\nx-okf-rs-source: "),
                 "{bundle}: {relative}"
             );
@@ -231,10 +252,6 @@ fn u4_u12_u18_the_upgrade_gives_a_valid_v03_bundle() {
             );
             assert!(
                 frontmatter.contains("\nx-okf-rs-body-hash: sha256:"),
-                "{bundle}: {relative}"
-            );
-            assert!(
-                frontmatter.contains("\n  by: okf-rs/0.9"),
                 "{bundle}: {relative}"
             );
         }
@@ -274,6 +291,222 @@ fn u4_u12_u18_the_upgrade_gives_a_valid_v03_bundle() {
             "{bundle}: a second run changed the bundle"
         );
     }
+}
+
+/// U15 and U18: the removed function and the concepts of the deleted
+/// source file become `removed` tombstones without `superseded_by`, and
+/// keep what people added.
+#[test]
+fn u15_u18_removed_concepts_become_tombstones() {
+    for bundle in ["v08-edited", "v08-plain"] {
+        let scratch = Scratch::new(bundle);
+        let output = scratch.generate();
+        let out = stdout(&output);
+        assert!(
+            out.contains("Retired 4 concepts gone from the source, kept as deprecated tombstones:"),
+            "{bundle}: {out}"
+        );
+        for relative in REMOVED {
+            assert!(
+                out.contains(relative),
+                "{bundle}: {relative} isn't listed in {out}"
+            );
+            let text = scratch.read(relative);
+            let block = frontmatter(&text);
+            for expected in [
+                "\nstatus: deprecated\n",
+                "\nx-okf-rs-retired: removed\n",
+                "\nx-okf-rs-body-hash: sha256:",
+            ] {
+                assert!(
+                    block.contains(expected),
+                    "{bundle}: {relative} lacks {expected:?}:\n{text}"
+                );
+            }
+            for gone in [
+                "superseded_by",
+                "resource:",
+                "x-okf-rs-source",
+                "x-okf-rs-fingerprint",
+                "relationships:",
+            ] {
+                assert!(
+                    !block.contains(gone),
+                    "{bundle}: {relative} has {gone}:\n{text}"
+                );
+            }
+            assert!(text.contains("\n# Deprecated\n\n"), "{bundle}: {relative}");
+        }
+        // The function's file still exists, so it was removed from it.
+        assert!(scratch
+            .read(REMOVED[0])
+            .ends_with("is no longer in the source code. It was in `src/config.rs`.\n"));
+
+        if bundle == "v08-edited" {
+            // E4 and E5.
+            let original = |relative: &str| {
+                fs::read_to_string(fixtures().join("v08-edited").join(relative)).unwrap()
+            };
+            let normalize_key = scratch.read(REMOVED[0]);
+            let verified = &original(REMOVED[0])[original(REMOVED[0]).find("verified:").unwrap()..];
+            let verified = &verified[..verified.find("---\n").unwrap()];
+            assert!(normalize_key.contains(verified), "{normalize_key}");
+            let log_start = scratch.read(REMOVED[2]);
+            let kept = &original(REMOVED[2])[original(REMOVED[2]).find("x-acme-owner").unwrap()..];
+            let kept = &kept[..kept.find("---\n").unwrap()];
+            assert!(log_start.contains(kept), "{log_start}");
+        }
+
+        // Read commands leave the tombstones out.
+        let search = scratch.run(&["search", "normalize_key"]);
+        assert!(search.status.success(), "{bundle}: {}", stderr(&search));
+        assert!(
+            !stdout(&search).contains("functions/src/config/normalize_key"),
+            "{}",
+            stdout(&search)
+        );
+    }
+}
+
+/// U16: a source file that can't be read stops the upgrade, names the
+/// file, and changes nothing. A file that fails to parse does the same.
+#[test]
+fn u16_an_incomplete_scan_stops_the_upgrade() {
+    let scratch = Scratch::new("v08-edited");
+    let before = scratch.state();
+    let source = scratch.project.join("src/config.rs");
+    let unreadable = Unreadable::new(&source);
+    assert!(unreadable.is_some() || !cfg!(windows));
+    if unreadable.is_some() {
+        let output = scratch.run(&["generate"]);
+        assert!(!output.status.success());
+        let report = stderr(&output);
+        assert!(
+            report.contains("\n\nsrc/config.rs\n  could not be read: "),
+            "{report}"
+        );
+        assert!(
+            report.contains("Why: the upgrade retires concepts that disappeared, and that needs a complete scan."),
+            "{report}"
+        );
+        scratch.assert_unchanged(&before);
+    }
+    drop(unreadable);
+
+    fs::write(
+        scratch.project.join("src/broken.rs"),
+        "pub fn ok() {}\n\nfn (\n",
+    )
+    .unwrap();
+    let output = scratch.run(&["generate"]);
+    assert!(!output.status.success());
+    let report = stderr(&output);
+    assert!(
+        report.contains("\n\nsrc/broken.rs\n  has a syntax error at line 3.\n"),
+        "{report}"
+    );
+    scratch.assert_unchanged(&before);
+}
+
+/// A file that this process keeps unreadable while the value lives: open
+/// without sharing on Windows, mode 000 on Unix. `None` where that doesn't
+/// stop a read, such as for root.
+struct Unreadable {
+    #[cfg(windows)]
+    _handle: fs::File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl Unreadable {
+    #[cfg(windows)]
+    fn new(path: &Path) -> Option<Unreadable> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        fs::read(path)
+            .is_err()
+            .then_some(Unreadable { _handle: handle })
+    }
+
+    #[cfg(unix)]
+    fn new(path: &Path) -> Option<Unreadable> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = Unreadable {
+            path: path.to_path_buf(),
+        };
+        fs::read(path).is_err().then_some(unreadable)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn new(_path: &Path) -> Option<Unreadable> {
+        None
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// U17: a source file that still exists but is no longer scanned stops the
+/// upgrade, which lists the 0.8 files concerned. `--prune` deletes them
+/// and lists them.
+#[test]
+fn u17_an_excluded_source_stops_the_upgrade_until_pruned() {
+    let scratch = Scratch::new("v08-plain");
+    fs::write(scratch.project.join(".gitignore"), "/src/config.rs\n").unwrap();
+    let before = scratch.state();
+    let concerned = [
+        "classes/src/config/Config.md",
+        "functions/src/config/Config/validate.md",
+        "functions/src/config/normalize_key.md",
+        "functions/src/config/parse_config.md",
+        "functions/src/config/parse_config_legacy.md",
+        "modules/src/config.md",
+    ];
+
+    let output = scratch.run(&["generate"]);
+    assert!(!output.status.success());
+    let report = stderr(&output);
+    for relative in concerned {
+        assert!(
+            report.contains(&format!(
+                "knowledge/{relative}\n  This concept comes from src/config.rs, which still exists but is no\n  longer scanned"
+            )),
+            "{relative} isn't in:\n{report}"
+        );
+    }
+    assert!(report.contains("`okf-rs generate --prune` to delete this concept file."));
+    scratch.assert_unchanged(&before);
+
+    let output = scratch.run(&["generate", "--prune"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("of concepts gone from the source (--prune):"),
+        "{out}"
+    );
+    for relative in concerned {
+        assert!(out.contains(relative), "{relative} isn't listed in {out}");
+        assert!(
+            !scratch.bundle().join(relative).exists(),
+            "{relative} is still there"
+        );
+    }
+    // The concepts of the deleted source file are gone for good too.
+    assert!(!scratch
+        .bundle()
+        .join("functions/src/legacy/log_start.md")
+        .exists());
+    assert!(scratch.read("index.md").contains("okf_version: \"0.3\""));
 }
 
 /// U5: a file okf-rs didn't write keeps its `resource` and `visibility`.

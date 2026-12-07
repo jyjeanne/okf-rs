@@ -701,6 +701,7 @@ pub fn extract(source: &str, relative_path: &str) -> Result<FileExtraction> {
         concepts: all,
         calls,
         types,
+        syntax_error: crate::common::first_syntax_error(tree.root_node()),
     })
 }
 

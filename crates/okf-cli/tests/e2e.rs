@@ -40,9 +40,28 @@ fn repo_root() -> PathBuf {
 /// Copies this repository's source into `dst`, skipping build artifacts
 /// (`target/`) and VCS metadata (`.git/`) — the same things the analyzer
 /// itself ignores, and copying them would only make the fixture slower
-/// and (for `.git/`) confuse `okf-rs diff`'s own git-root detection.
+/// and (for `.git/`) confuse `okf-rs diff`'s own git-root detection. The
+/// bundle and cache a local `okf-rs generate` left in the checkout are
+/// skipped too, so every run starts from the same state: without `.git/`,
+/// `generate` can't retire the concepts of an older local bundle.
 fn copy_repo_into(dst: &Path) {
-    copy_dir(&repo_root(), dst);
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(repo_root()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let generated = name == "knowledge"
+            || name == ".okf-cache.json"
+            || name.to_string_lossy().contains(".okf-rs-");
+        if generated {
+            continue;
+        }
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_dir() {
+            copy_dir(&entry.path(), &dst.join(&name));
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), dst.join(&name)).unwrap();
+        }
+    }
 }
 
 fn copy_dir(src: &Path, dst: &Path) {
@@ -1443,67 +1462,340 @@ fn standalone_binary_check_fresh_reports_stale_after_a_source_change() {
     assert_eq!(bundle_before, bundle_after);
 }
 
-/// Renaming a function and regenerating must not leave the old concept
-/// file behind: a leftover would still be linked from nowhere (`validate`
-/// would flag it), still show up in `search`, and keep `--check-fresh`
-/// reporting the bundle stale forever, since a fresh generation never has
-/// it.
+/// A Rust crate in its own git repository, for the lifecycle tests
+/// (`docs/migration-okf-03.md`, §6.6): retiring a concept needs the
+/// commit the bundle was generated from.
+struct GitProject {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+const LIB: &str = "mod util;\n\npub fn run() {\n    util::helper();\n}\n\npub fn extra() {}\n";
+
+impl GitProject {
+    fn new() -> GitProject {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project");
+        fs::create_dir_all(path.join("src")).unwrap();
+        let project = GitProject { _dir: dir, path };
+        project.put(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        project.put("src/lib.rs", LIB);
+        project.put("src/util.rs", "pub fn helper() {}\n");
+        project.git(&["init", "-q", "-b", "main"]);
+        project.git(&["config", "user.name", "okf-rs e2e tests"]);
+        project.git(&["config", "user.email", "e2e@example.invalid"]);
+        project.git(&["config", "commit.gpgsign", "false"]);
+        project.git(&["config", "core.autocrlf", "false"]);
+        project.put(".gitignore", "/knowledge/\n/.okf-cache.json\n");
+        project.commit("initial");
+        project
+    }
+
+    fn put(&self, relative: &str, content: &str) {
+        let path = self.path.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.path)
+            .output()
+            .expect("failed to run git");
+        assert!(output.status.success(), "git {args:?} failed: {output:?}");
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        run(&self.path, args)
+    }
+
+    fn generate(&self, args: &[&str]) -> Output {
+        let mut all = vec!["generate", "."];
+        all.extend_from_slice(args);
+        let output = self.run(&all);
+        assert_success(&output, &all);
+        output
+    }
+
+    fn concept(&self, id: &str) -> String {
+        fs::read_to_string(self.path.join("knowledge").join(format!("{id}.md"))).unwrap()
+    }
+
+    /// Adds a human verification to a concept file, as a person would.
+    fn verify(&self, id: &str) {
+        let path = self.path.join("knowledge").join(format!("{id}.md"));
+        let text = fs::read_to_string(&path).unwrap();
+        let text = text.replacen(
+            "\n---\n",
+            "\nverified:\n  - by: human:reviewer\n    at: \"2026-06-01T09:00:00Z\"\n---\n",
+            1,
+        );
+        fs::write(path, text).unwrap();
+    }
+
+    fn bundle(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        files_under(&self.path.join("knowledge"), &mut files);
+        files
+    }
+}
+
+fn files_under(dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            files_under(&entry.path(), out);
+        } else {
+            out.insert(
+                entry.path().display().to_string(),
+                fs::read(entry.path()).unwrap(),
+            );
+        }
+    }
+}
+
+/// §6.6 A: a renamed source file leaves tombstones that point to the new
+/// concepts and keep `verified`, and no read command shows them.
 #[test]
-fn standalone_binary_generate_removes_the_files_of_a_renamed_function() {
-    let workspace = tempfile::tempdir().unwrap();
-    let project = workspace.path().join("project");
-    fs::create_dir_all(project.join("src")).unwrap();
-    fs::write(
-        project.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(
-        project.join("src/lib.rs"),
-        "pub fn old_name() {}\npub fn caller() { old_name(); }\n",
-    )
-    .unwrap();
-    assert_success(&run(&project, &["generate", "."]), &["generate"]);
-    let functions = project.join("knowledge/functions");
-    let old_file = fs::read_dir(&functions)
-        .unwrap()
-        .flatten()
-        .flat_map(|module| fs::read_dir(module.path()).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| n == "old_name.md"))
-        .expect("first generate should write old_name.md");
-    let notes = project.join("knowledge/NOTES.md");
-    fs::write(&notes, "Hand-written, not okf-rs's.\n").unwrap();
+fn lifecycle_a_renamed_source_file_leaves_tombstones() {
+    let project = GitProject::new();
+    project.generate(&[]);
+    project.verify("functions/src/util/helper");
 
-    fs::write(
-        project.join("src/lib.rs"),
-        "pub fn new_name() {}\npub fn caller() { new_name(); }\n",
-    )
-    .unwrap();
-    let regenerate = run(&project, &["generate", "."]);
-    assert_success(&regenerate, &["generate"]);
-
-    assert!(!old_file.exists(), "{} was left behind", old_file.display());
-    assert!(old_file.with_file_name("new_name.md").exists());
-    assert!(notes.exists(), "a file okf-rs didn't write was removed");
-    // `validate` would (rightly) flag the plain note itself.
-    fs::remove_file(&notes).unwrap();
+    project.git(&["mv", "src/util.rs", "src/tools.rs"]);
+    project.put("src/lib.rs", &LIB.replace("util", "tools"));
+    project.commit("rename util to tools");
+    let generate = project.generate(&[]);
+    let out = stdout_of(&generate);
     assert!(
-        stdout_of(&regenerate).contains("Removed 1 stale file"),
-        "unexpected output: {}",
-        stdout_of(&regenerate)
+        out.contains("Retired 2 concepts gone from the source, kept as deprecated tombstones:"),
+        "{out}"
     );
 
-    let validate = run(&project, &["validate", "knowledge"]);
-    assert_success(&validate, &["validate"]);
+    let helper = project.concept("functions/src/util/helper");
+    for expected in [
+        "\nstatus: deprecated\nsuperseded_by: /functions/src/tools/helper.md\nx-okf-rs-retired: renamed\n",
+        "\nverified:\n  - by: human:reviewer\n",
+        "\n# Deprecated\n\n`helper` moved to [helper](",
+    ] {
+        assert!(helper.contains(expected), "missing {expected:?} in:\n{helper}");
+    }
+    assert!(project
+        .concept("modules/src/util")
+        .contains("\nsuperseded_by: /modules/src/tools.md\n"));
+    assert!(project
+        .concept("functions/src/tools/helper")
+        .contains("x-okf-rs-source: src/tools.rs"));
+
+    // Read commands leave tombstones out.
+    let search = project.run(&["search", "helper"]);
+    assert_success(&search, &["search"]);
+    assert!(stdout_of(&search).contains("functions/src/tools/helper"));
+    assert!(
+        !stdout_of(&search).contains("util"),
+        "{}",
+        stdout_of(&search)
+    );
+    for args in [
+        &["graph", "callers", "functions/src/util/helper"][..],
+        &["explore", "functions/src/util/helper"][..],
+    ] {
+        let output = project.run(args);
+        assert!(!output.status.success(), "{args:?} found a tombstone");
+        assert!(
+            stderr_of(&output).contains("no concept"),
+            "{}",
+            stderr_of(&output)
+        );
+    }
+    let callers = project.run(&["graph", "callers", "functions/src/tools/helper"]);
+    assert_success(&callers, &["graph callers"]);
+    assert!(stdout_of(&callers).contains("functions/src/run"));
+    let docs = project.run(&["docs", "--format", "markdown", "--output", "docs.md"]);
+    assert_success(&docs, &["docs"]);
+    let docs = fs::read_to_string(project.path.join("docs.md")).unwrap();
+    assert!(!docs.contains("util"), "{docs}");
+
+    // Tombstones are exempt from the orphan check.
+    let validate = project.run(&["validate", "knowledge", "--ci"]);
+    assert_success(&validate, &["validate --ci"]);
     assert!(
         stdout_of(&validate).contains("no issues found"),
-        "unexpected output: {}",
+        "{}",
         stdout_of(&validate)
     );
-    let check = run(&project, &["generate", ".", "--check-fresh"]);
-    assert_success(&check, &["generate --check-fresh"]);
-    assert!(stdout_of(&check).contains("Up to date"));
+    let fresh = project.run(&["generate", ".", "--check-fresh"]);
+    assert_success(&fresh, &["generate --check-fresh"]);
+
+    let before = project.bundle();
+    let again = project.generate(&[]);
+    assert!(!stdout_of(&again).contains("Retired"));
+    assert_eq!(project.bundle(), before, "a second run changed the bundle");
+}
+
+/// §6.6 B: a removed function becomes a tombstone without
+/// `superseded_by`. When it comes back, it is restored, and `--prune`
+/// deletes a tombstone and lists it.
+#[test]
+fn lifecycle_a_removed_function_is_retired_restored_and_pruned() {
+    let project = GitProject::new();
+    project.generate(&[]);
+    project.verify("functions/src/extra");
+
+    project.put("src/lib.rs", &LIB.replace("\npub fn extra() {}\n", ""));
+    project.commit("remove extra");
+    let retired = project.generate(&[]);
+    assert!(stdout_of(&retired).contains("Retired 1 concept gone from the source"));
+    let tombstone = project.concept("functions/src/extra");
+    assert!(
+        tombstone.contains("\nstatus: deprecated\nx-okf-rs-retired: removed\n"),
+        "{tombstone}"
+    );
+    assert!(
+        tombstone.contains("\nverified:\n  - by: human:reviewer\n"),
+        "{tombstone}"
+    );
+    assert!(!tombstone.contains("superseded_by"), "{tombstone}");
+    assert!(tombstone.ends_with(
+        "\n# Deprecated\n\n`extra` is no longer in the source code. It was in `src/lib.rs`.\n"
+    ));
+
+    project.put("src/lib.rs", LIB);
+    project.commit("bring extra back");
+    let restored = project.generate(&[]);
+    assert!(
+        stdout_of(&restored).contains("Restored 1 tombstone whose concept is back:"),
+        "{}",
+        stdout_of(&restored)
+    );
+    let back = project.concept("functions/src/extra");
+    for gone in ["status:", "superseded_by", "x-okf-rs-retired", "Deprecated"] {
+        assert!(!back.contains(gone), "{gone} in:\n{back}");
+    }
+    assert!(
+        back.contains("\nverified:\n  - by: human:reviewer\n"),
+        "{back}"
+    );
+
+    project.put("src/lib.rs", &LIB.replace("\npub fn extra() {}\n", ""));
+    project.commit("remove extra again");
+    project.generate(&[]);
+    let pruned = project.generate(&["--prune"]);
+    let out = stdout_of(&pruned);
+    assert!(
+        out.contains("Deleted 1 file of concepts gone from the source (--prune):"),
+        "{out}"
+    );
+    assert!(out.contains("functions/src/extra.md"), "{out}");
+    assert!(!project
+        .path
+        .join("knowledge/functions/src/extra.md")
+        .exists());
+}
+
+/// §6.6 C: a branch switch, a file that fails to parse, and a file newly
+/// excluded from the scan retire nothing.
+#[test]
+fn lifecycle_nothing_is_retired_while_a_concept_may_only_be_absent() {
+    let project = GitProject::new();
+    project.put("src/hidden.rs", "pub fn hidden() {}\n");
+    project.commit("add hidden");
+    project.generate(&[]);
+    let extra = project.concept("functions/src/extra");
+
+    // A branch that lacks `extra`, made from before the bundle's commit.
+    project.git(&["checkout", "-q", "-b", "side", "HEAD~1"]);
+    project.put("src/lib.rs", &LIB.replace("\npub fn extra() {}\n", ""));
+    project.commit("side without extra");
+    let side = project.generate(&[]);
+    assert!(
+        !stdout_of(&side).contains("Retired"),
+        "{}",
+        stdout_of(&side)
+    );
+    assert!(
+        stderr_of(&side).contains("which isn't an ancestor of HEAD"),
+        "{}",
+        stderr_of(&side)
+    );
+    assert_eq!(project.concept("functions/src/extra"), extra);
+
+    // Back on main: `extra` is removed while another file fails to parse.
+    project.git(&["checkout", "-q", "main"]);
+    project.generate(&[]);
+    project.put("src/lib.rs", &LIB.replace("\npub fn extra() {}\n", ""));
+    project.put("src/broken.rs", "pub fn ok() {}\n\nfn (\n");
+    let broken = project.generate(&[]);
+    let err = stderr_of(&broken);
+    assert!(
+        err.contains("warning: src/broken.rs has a syntax error at line 3"),
+        "{err}"
+    );
+    assert!(
+        err.contains("nothing is retired after an incomplete scan"),
+        "{err}"
+    );
+    assert_eq!(project.concept("functions/src/extra"), extra);
+
+    // A file newly excluded from the scan keeps its concepts as they are.
+    fs::remove_file(project.path.join("src/broken.rs")).unwrap();
+    project.put("src/lib.rs", LIB);
+    project.generate(&[]);
+    let hidden = project.concept("functions/src/hidden/hidden");
+    project.put(
+        ".gitignore",
+        "/knowledge/\n/.okf-cache.json\n/src/hidden.rs\n",
+    );
+    let excluded = project.generate(&[]);
+    assert!(!stdout_of(&excluded).contains("Retired"));
+    assert!(
+        stderr_of(&excluded).contains("functions/src/hidden/hidden.md"),
+        "{}",
+        stderr_of(&excluded)
+    );
+    assert_eq!(project.concept("functions/src/hidden/hidden"), hidden);
+}
+
+/// §6.6: retiring a function whose body was edited by hand stops, and
+/// `--discard-body-edits` lets it proceed.
+#[test]
+fn lifecycle_retiring_an_edited_body_stops_until_discarded() {
+    let project = GitProject::new();
+    project.generate(&[]);
+    let path = project.path.join("knowledge/functions/src/extra.md");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}\nMy notes about extra.\n")).unwrap();
+    project.put("src/lib.rs", &LIB.replace("\npub fn extra() {}\n", ""));
+    project.commit("remove extra");
+
+    let before = project.bundle();
+    let stopped = project.run(&["generate", "."]);
+    assert!(!stopped.status.success());
+    let err = stderr_of(&stopped);
+    assert!(
+        err.contains("functions/src/extra.md\n  body: edited since okf-rs generated it"),
+        "{err}"
+    );
+    assert_eq!(project.bundle(), before);
+
+    let discarded = project.generate(&["--discard-body-edits"]);
+    assert!(stdout_of(&discarded).contains("Retired 1 concept"));
+    assert!(stdout_of(&discarded).contains("Overwrote 1 hand-edited body"));
+    let tombstone = project.concept("functions/src/extra");
+    assert!(!tombstone.contains("My notes"), "{tombstone}");
+    assert!(
+        tombstone.contains("x-okf-rs-retired: removed"),
+        "{tombstone}"
+    );
 }
 
 /// `--check-fresh` needs an existing bundle to compare against -- on a

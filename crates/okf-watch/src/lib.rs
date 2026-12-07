@@ -84,8 +84,8 @@ pub fn watch(
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
-        // A transient failure here (e.g. a file deleted between the
-        // directory scan and its read, racing an in-progress edit) must
+        // A transient failure here (e.g. another program holding a file
+        // in the bundle open while it is swapped) must
         // not end the watch session -- only the initial baseline
         // regenerate above is allowed to fail the whole call, matching
         // this function's documented contract of running until
@@ -118,16 +118,36 @@ fn regenerate_once(
     let (result, stats) = okf_analyzer::analyze_with_cache(&project, cache)?;
     let source_revision = okf_core::git::head_revision(project_root);
     let clock = okf_core::git::ChangeClock::starting_now(project_root);
-    okf_generator::write_bundle(
+    // What this run scanned: a file that failed, such as one saved halfway
+    // through an edit, keeps any concept from being retired (D6).
+    let scan = okf_generator::SourceScan {
+        root: result.root.clone(),
+        files: result.scanned.iter().cloned().collect(),
+        failures: result
+            .failures
+            .iter()
+            .map(|failure| (failure.file.clone(), failure.reason.clone()))
+            .collect(),
+        dita: None,
+    };
+    let written = okf_generator::write_bundle(
         &result.concepts,
         bundle_output,
         &okf_generator::WriteOptions {
             source_revision: source_revision.as_deref(),
             clock: &clock,
             discard_body_edits: false,
+            scan: &scan,
+            prune: false,
         },
     )?;
     cache.save(cache_path)?;
+    for (file, reason) in &scan.failures {
+        eprintln!("okf-rs watch: warning: {file} {reason}");
+    }
+    for warning in &written.warnings {
+        eprintln!("okf-rs watch: warning: {warning}");
+    }
 
     let ids: BTreeSet<String> = result.concepts.iter().map(|c| c.id.clone()).collect();
     let changed = stats.reparsed > 0 || last_ids.as_ref() != Some(&ids);

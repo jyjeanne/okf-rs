@@ -53,6 +53,60 @@ use std::path::{Path, PathBuf};
 pub struct AnalysisResult {
     pub root: PathBuf,
     pub concepts: Vec<Concept>,
+    /// Every file the scan covered, relative to the project root: the
+    /// source files and the package manifests, failed ones included.
+    pub scanned: Vec<String>,
+    /// The files the scan couldn't cover completely, in path order. Empty
+    /// when the scan is complete. `generate` retires concepts only after a
+    /// complete scan (`docs/migration-okf-03.md`, D6).
+    pub failures: Vec<ScanFailure>,
+}
+
+impl AnalysisResult {
+    /// Fails on the first file that couldn't be read or analyzed, for
+    /// callers that need every file, such as `diff` between two refs. A
+    /// syntax error isn't an error here: the rest of the file was
+    /// extracted. A manifest that couldn't be read is reported on stderr,
+    /// and its package is left out.
+    pub fn require_every_file(&self) -> Result<()> {
+        for failure in &self.failures {
+            match failure.kind {
+                ScanFailureKind::Read | ScanFailureKind::Extract => {
+                    anyhow::bail!("{}: {}", failure.file, failure.reason)
+                }
+                ScanFailureKind::Manifest => {
+                    eprintln!("warning: {}: {}", failure.file, failure.reason)
+                }
+                ScanFailureKind::Syntax => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A file the scan couldn't cover completely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFailure {
+    /// The file, relative to the project root.
+    pub file: String,
+    pub kind: ScanFailureKind,
+    /// What went wrong, as a phrase that follows the file name, such as
+    /// `has a syntax error at line 12`.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanFailureKind {
+    /// The file couldn't be read. Nothing was extracted from it.
+    Read,
+    /// Extraction failed. Nothing was extracted from the file.
+    Extract,
+    /// Tree-sitter found a syntax error. The rest of the file was
+    /// extracted, but concepts near the error may be missing.
+    Syntax,
+    /// A package manifest couldn't be read or parsed. Its package is left
+    /// out.
+    Manifest,
 }
 
 /// Counts of files reused from the cache vs. freshly re-parsed by one
@@ -89,9 +143,14 @@ pub(crate) struct ResolvedEdge {
 /// set. Deterministic: running this twice over unchanged source produces
 /// byte-identical results (no wall-clock timestamps, no unordered maps
 /// affecting output order).
+///
+/// Fails when a file can't be read or analyzed (see
+/// [`AnalysisResult::require_every_file`]).
 pub fn analyze(project: &Project) -> Result<AnalysisResult> {
     let mut cache = AnalysisCache::default();
-    Ok(analyze_with_cache(project, &mut cache)?.0)
+    let result = analyze_with_cache(project, &mut cache)?.0;
+    result.require_every_file()?;
+    Ok(result)
 }
 
 /// Like [`analyze`], but skips re-parsing any file whose content hash
@@ -107,6 +166,10 @@ pub fn analyze(project: &Project) -> Result<AnalysisResult> {
 /// source changes during local development) are responsible for loading
 /// it beforehand and saving it afterward with [`AnalysisCache::load`]/
 /// [`AnalysisCache::save`].
+///
+/// A file that can't be read or analyzed doesn't stop the run: it is
+/// listed in [`AnalysisResult::failures`], and the other files are
+/// analyzed as usual.
 pub fn analyze_with_cache(
     project: &Project,
     cache: &mut AnalysisCache,
@@ -165,7 +228,16 @@ pub fn analyze_with_cache_lsp_warmed(
     use_lsp: bool,
     warmup: Option<CrateWarmup>,
 ) -> Result<(AnalysisResult, IncrementalStats)> {
-    let mut concepts = detect_packages(project)?;
+    let mut failures: Vec<ScanFailure> = Vec::new();
+    let mut concepts = detect_packages(project, &mut failures);
+    let mut scanned: Vec<String> = project
+        .files
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .chain(project.packages.iter().map(manifest_file))
+        .collect();
+    scanned.sort();
+    scanned.dedup();
 
     let mut calls: Vec<(CallCandidate, Language, String)> = Vec::new();
     let mut type_facts: Vec<okf_tree_sitter::TypeFacts> = Vec::new();
@@ -187,28 +259,33 @@ pub fn analyze_with_cache_lsp_warmed(
     // input-order-preserving `Vec`, so output is byte-identical to the
     // sequential version regardless of which thread finished first.
     //
-    // Collecting into `Result<Vec<_>, _>` (rather than `Vec<Result<_>>`
-    // plus a manual first-error scan) uses rayon's own short-circuiting
-    // `FromParallelIterator` impl for `Result`: once any item produces an
-    // `Err`, rayon stops handing out further work to idle threads, so a
-    // file that fails early (a permission error, a deleted file) no
-    // longer guarantees every other file in the project gets read and
-    // parsed first — closer to the old sequential loop's fail-fast
-    // behavior than an unconditional "process everything, then report
-    // the first error" would be.
-    let file_results: Vec<FileParseResult> = project
+    // A file that fails doesn't stop the others: every failure is
+    // collected, so `generate` can name them all and knows the scan was
+    // incomplete (D6).
+    let file_results: Vec<Result<FileParseResult, ScanFailure>> = project
         .files
         .par_iter()
-        .map(|file| -> Result<FileParseResult> {
-            let source = okf_core::read_source_lossy(&file.absolute_path)
-                .with_context(|| format!("failed to read {}", file.relative_path))?;
+        .map(|file| -> Result<FileParseResult, ScanFailure> {
+            let failed = |kind, reason| ScanFailure {
+                file: file.relative_path.clone(),
+                kind,
+                reason,
+            };
+            let source = okf_core::read_source_lossy(&file.absolute_path).map_err(|error| {
+                failed(ScanFailureKind::Read, format!("could not be read: {error}"))
+            })?;
             let hash = cache::hash_content(&source);
 
             let (mut extraction, reused) = match cache.get(&file.relative_path, hash) {
                 Some(extraction) => (extraction, true),
                 None => {
-                    let extraction = okf_tree_sitter::extract_source(&source, file)
-                        .with_context(|| format!("failed to analyze {}", file.relative_path))?;
+                    let extraction =
+                        okf_tree_sitter::extract_source(&source, file).map_err(|error| {
+                            failed(
+                                ScanFailureKind::Extract,
+                                format!("could not be analyzed: {error:#}"),
+                            )
+                        })?;
                     (extraction, false)
                 }
             };
@@ -222,9 +299,23 @@ pub fn analyze_with_cache_lsp_warmed(
                 source: if use_lsp { Some(source) } else { None },
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
 
     for result in file_results {
+        let result = match result {
+            Ok(result) => result,
+            Err(failure) => {
+                failures.push(failure);
+                continue;
+            }
+        };
+        if let Some(line) = result.extraction.syntax_error {
+            failures.push(ScanFailure {
+                file: result.relative_path.clone(),
+                kind: ScanFailureKind::Syntax,
+                reason: format!("has a syntax error at line {line}"),
+            });
+        }
         if result.reused {
             stats.reused += 1;
         } else {
@@ -313,10 +404,13 @@ pub fn analyze_with_cache_lsp_warmed(
         });
     }
 
+    failures.sort_by(|a, b| a.file.cmp(&b.file));
     Ok((
         AnalysisResult {
             root: project.root.clone(),
             concepts,
+            scanned,
+            failures,
         },
         stats,
     ))
@@ -336,7 +430,7 @@ pub fn analyze_with_cache_lsp_warmed(
 /// that had an ambiguous call but were never actually probed, broken down
 /// by why — see [`lsp::probe_cold_crates`].
 pub fn probe_cold_crates(project: &Project) -> Result<(Vec<lsp::CrateProbeResult>, ProbeSkips)> {
-    let mut concepts = detect_packages(project)?;
+    let mut concepts = detect_packages(project, &mut Vec::new());
     let mut calls: Vec<(CallCandidate, Language, String)> = Vec::new();
     let mut type_facts: Vec<okf_tree_sitter::TypeFacts> = Vec::new();
     let mut file_sources: HashMap<String, String> = HashMap::new();
@@ -1017,7 +1111,21 @@ fn score_impact(
 /// manifest with no declared name (e.g. a Cargo workspace root with no
 /// `[package]` table of its own — a "virtual manifest") is skipped: there
 /// is nothing to name the concept after.
-fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
+/// A package's manifest, relative to the project root: the `file` of its
+/// `Package` concept.
+fn manifest_file(pkg_root: &okf_core::PackageRoot) -> String {
+    if pkg_root.relative_dir.is_empty() {
+        pkg_root.manifest.file_name().to_string()
+    } else {
+        format!(
+            "{}/{}",
+            pkg_root.relative_dir,
+            pkg_root.manifest.file_name()
+        )
+    }
+}
+
+fn detect_packages(project: &Project, failures: &mut Vec<ScanFailure>) -> Vec<Concept> {
     let mut packages = Vec::new();
 
     // How many manifests share each directory -- almost always one, but a
@@ -1048,7 +1156,8 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
         // A manifest that fails to read or parse is skipped rather than
         // aborting analysis of the whole project -- one malformed or
         // mid-edit manifest shouldn't take every other, valid package in
-        // the workspace down with it.
+        // the workspace down with it. It is listed as a failure, so the
+        // scan counts as incomplete.
         let name = match pkg_root.manifest {
             ManifestKind::Cargo => read_cargo_name(&manifest_path),
             ManifestKind::Npm => read_npm_name(&manifest_path),
@@ -1059,10 +1168,11 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
             Ok(Some(name)) => name,
             Ok(None) => continue,
             Err(e) => {
-                eprintln!(
-                    "warning: skipping unreadable manifest {}: {e:#}",
-                    manifest_path.display()
-                );
+                failures.push(ScanFailure {
+                    file: manifest_file(pkg_root),
+                    kind: ScanFailureKind::Manifest,
+                    reason: format!("could not be read as a package manifest: {e:#}"),
+                });
                 continue;
             }
         };
@@ -1084,15 +1194,7 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
                 dir_id
             }
         };
-        let file = if pkg_root.relative_dir.is_empty() {
-            pkg_root.manifest.file_name().to_string()
-        } else {
-            format!(
-                "{}/{}",
-                pkg_root.relative_dir,
-                pkg_root.manifest.file_name()
-            )
-        };
+        let file = manifest_file(pkg_root);
 
         packages.push(Concept {
             id: Concept::make_id(ConceptKind::Package, &qualified_name),
@@ -1115,7 +1217,7 @@ fn detect_packages(project: &Project) -> Result<Vec<Concept>> {
             relationships: Vec::new(),
         });
     }
-    Ok(packages)
+    packages
 }
 
 fn read_cargo_name(manifest_path: &Path) -> Result<Option<String>> {
@@ -2455,6 +2557,70 @@ mod tests {
         fs::write(dir.path().join("src/a.rs"), "pub fn caller() { callee() }").unwrap();
         fs::write(dir.path().join("src/b.rs"), "pub fn callee() {}").unwrap();
         dir
+    }
+
+    /// D6: a file that can't be read, a syntax error and a manifest that
+    /// can't be parsed are each listed, and every other file is analyzed.
+    #[test]
+    fn files_that_fail_are_listed_and_the_rest_is_analyzed() {
+        let dir = two_file_project();
+        fs::write(dir.path().join("src/gone.rs"), "pub fn gone() {}").unwrap();
+        fs::write(
+            dir.path().join("src/broken.rs"),
+            "pub fn ok() {}\n\nfn ( {\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package\nname = ").unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        // Listed by the scan, then deleted before it is read.
+        fs::remove_file(dir.path().join("src/gone.rs")).unwrap();
+
+        let mut cache = AnalysisCache::default();
+        let (result, _) = analyze_with_cache(&project, &mut cache).unwrap();
+        let failures: Vec<(&str, ScanFailureKind)> = result
+            .failures
+            .iter()
+            .map(|f| (f.file.as_str(), f.kind))
+            .collect();
+        assert_eq!(
+            failures,
+            vec![
+                ("Cargo.toml", ScanFailureKind::Manifest),
+                ("src/broken.rs", ScanFailureKind::Syntax),
+                ("src/gone.rs", ScanFailureKind::Read),
+            ]
+        );
+        assert_eq!(
+            result.failures[1].reason, "has a syntax error at line 3",
+            "{:?}",
+            result.failures
+        );
+        assert!(result.failures[2].reason.starts_with("could not be read: "));
+        assert_eq!(
+            result.scanned,
+            vec![
+                "Cargo.toml",
+                "src/a.rs",
+                "src/b.rs",
+                "src/broken.rs",
+                "src/gone.rs"
+            ]
+        );
+        let ids = sorted_ids(&result.concepts);
+        assert!(ids.contains(&"functions/src/broken/ok"), "{ids:?}");
+        assert!(ids.contains(&"functions/src/b/callee"), "{ids:?}");
+
+        // A cached extraction keeps its syntax error.
+        let (again, stats) = analyze_with_cache(&project, &mut cache).unwrap();
+        assert_eq!(stats.reused, 3);
+        assert_eq!(again.failures, result.failures);
+
+        // `analyze` still fails on a file it can't read.
+        let error = analyze(&project).unwrap_err().to_string();
+        assert!(
+            error.starts_with("src/gone.rs: could not be read: "),
+            "{error}"
+        );
     }
 
     /// With extraction now parallelized across a rayon thread pool (see

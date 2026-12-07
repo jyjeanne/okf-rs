@@ -196,6 +196,14 @@ pub fn concept_type(frontmatter: &serde_yaml::Mapping) -> Option<&str> {
     values::string(frontmatter.get("type")).filter(|t| !t.trim().is_empty())
 }
 
+/// Whether a concept's frontmatter marks it as a tombstone that okf-rs
+/// kept for a concept gone from the source (`x-okf-rs-retired`, D6).
+/// [`read_bundle`] and the other readers of the code model leave
+/// tombstones out, and the orphan check exempts them.
+pub fn is_tombstone(frontmatter: &serde_yaml::Mapping) -> bool {
+    values::present(frontmatter.get(keys::RETIRED)).is_some()
+}
+
 /// Whether `path` could be a concept file from its name alone: a `.md`
 /// file that isn't `index.md` or `log.md` (§3.1). Whether it is one
 /// depends on its frontmatter (see [`classify`]). [`read_bundle`] reads
@@ -338,6 +346,9 @@ pub fn read_bundle(bundle_dir: &Path) -> Result<Vec<Concept>> {
 
 fn parse_concept(id: String, content: &str) -> Option<Concept> {
     let (mapping, body) = frontmatter::read(content)?;
+    if is_tombstone(&mapping) {
+        return None;
+    }
 
     let (language, kind) = Concept::parse_frontmatter_type(concept_type(&mapping)?)?;
 
@@ -570,6 +581,36 @@ mod tests {
             concepts[0].relationships[0].resolver_version.as_deref(),
             Some("1.88.0")
         );
+    }
+
+    /// D6: a tombstone is kept for its history, not as part of the code
+    /// model.
+    #[test]
+    fn tombstones_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "functions/a.md",
+            "---\ntype: Rust Function\ntitle: a\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
+        );
+        write(
+            dir.path(),
+            "functions/old.md",
+            "---\ntype: Rust Function\ntitle: old\nstatus: deprecated\nx-okf-rs-retired: removed\n---\n\n# Deprecated\n",
+        );
+        // Deprecated by a person, not retired by okf-rs: still a concept.
+        write(
+            dir.path(),
+            "functions/legacy.md",
+            "---\ntype: Rust Function\ntitle: legacy\nstatus: deprecated\nx-okf-rs-retired: \"\"\n---\n",
+        );
+
+        let ids: Vec<String> = read_bundle(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["functions/a", "functions/legacy"]);
     }
 
     #[test]

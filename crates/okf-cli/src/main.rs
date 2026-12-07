@@ -178,6 +178,14 @@ enum Command {
         /// an `x-` key first; each body this overwrites is listed.
         #[arg(long, conflicts_with_all = ["check_determinism", "check_fresh"])]
         discard_body_edits: bool,
+        /// Delete the files of concepts that are gone from the source,
+        /// instead of keeping them as deprecated tombstones: tombstones,
+        /// and files left because their source wasn't scanned. Their
+        /// `verified` history goes with them. Each deleted file is listed.
+        /// Needs a complete scan: `generate --prune` stops if a source file
+        /// can't be read or parsed.
+        #[arg(long, conflicts_with_all = ["check_determinism", "check_fresh"])]
+        prune: bool,
     },
     /// Watch a project and keep its OKF bundle up to date as files change.
     /// Runs until interrupted (Ctrl+C). Regenerates once immediately, then
@@ -640,6 +648,7 @@ fn run(command: Command) -> Result<ExitCode> {
             warm_queries,
             check_fresh,
             discard_body_edits,
+            prune,
         } => {
             if check_determinism && check_fresh {
                 anyhow::bail!(
@@ -702,7 +711,10 @@ fn run(command: Command) -> Result<ExitCode> {
                         api_key: enrich_api_key,
                     },
                     dita,
-                    discard_body_edits,
+                    Destructive {
+                        discard_body_edits,
+                        prune,
+                    },
                 )
             }
         }
@@ -993,6 +1005,92 @@ struct EnrichArgs {
     api_key: Option<String>,
 }
 
+/// A DITA corpus imported into a run (`generate --dita`).
+struct DitaImport {
+    /// The path as the user gave it, for messages.
+    shown: String,
+    /// The directory the topics' paths are relative to.
+    base: PathBuf,
+    /// The topics imported, relative to `base`.
+    files: std::collections::HashSet<String>,
+    /// One line per topic that couldn't be imported.
+    skipped: Vec<String>,
+    imported: usize,
+}
+
+/// Imports the DITA corpus at `dita_path` into `concepts`.
+fn import_dita_into(
+    dita_path: &std::path::Path,
+    concepts: &mut Vec<okf_parser::Concept>,
+) -> Result<DitaImport> {
+    let (imported, skipped) = okf_dita::import_dita(dita_path)
+        .with_context(|| format!("failed to import DITA corpus at {}", dita_path.display()))?;
+    let base = if dita_path.is_file() {
+        dita_path.parent().unwrap_or(dita_path).to_path_buf()
+    } else {
+        dita_path.to_path_buf()
+    };
+    let import = DitaImport {
+        shown: dita_path.display().to_string(),
+        base,
+        files: imported.iter().map(|c| c.location.file.clone()).collect(),
+        skipped,
+        imported: imported.len(),
+    };
+    concepts.extend(imported);
+    Ok(import)
+}
+
+/// What a run scanned, so `write_bundle` retires only concepts that are
+/// surely gone (`docs/migration-okf-03.md`, D6): the analyzed files, the
+/// DITA corpus, and every file that failed. A DITA topic that couldn't be
+/// imported is a failure of the corpus as a whole.
+fn source_scan(
+    result: &okf_analyzer::AnalysisResult,
+    dita: Option<&DitaImport>,
+) -> okf_generator::SourceScan {
+    let mut failures: Vec<(String, String)> = result
+        .failures
+        .iter()
+        .map(|failure| (failure.file.clone(), failure.reason.clone()))
+        .collect();
+    if let Some(dita) = dita {
+        for skip in &dita.skipped {
+            failures.push((
+                dita.shown.clone(),
+                format!("has a DITA topic that couldn't be imported: {skip}"),
+            ));
+        }
+    }
+    okf_generator::SourceScan {
+        root: result.root.clone(),
+        files: result.scanned.iter().cloned().collect(),
+        failures,
+        dita: dita.map(|dita| (dita.base.clone(), dita.files.clone())),
+    }
+}
+
+/// Prints each file the scan couldn't cover, on stderr.
+fn warn_scan_failures(scan: &okf_generator::SourceScan) {
+    for (file, reason) in &scan.failures {
+        eprintln!("warning: {file} {reason}");
+    }
+}
+
+/// `count` followed by `one` or `many`.
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The `generate` flags that let it overwrite or delete what it otherwise
+/// keeps.
+struct Destructive {
+    /// `--discard-body-edits`.
+    discard_body_edits: bool,
+    /// `--prune`.
+    prune: bool,
+}
+
 fn cmd_generate(
     path: &std::path::Path,
     output: Option<PathBuf>,
@@ -1000,7 +1098,7 @@ fn cmd_generate(
     lsp: bool,
     enrich: EnrichArgs,
     dita: Option<PathBuf>,
-    discard_body_edits: bool,
+    destructive: Destructive,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
     let output = resolve_bundle_arg(&project.root, output);
@@ -1013,18 +1111,11 @@ fn cmd_generate(
     };
     let (mut result, stats) = okf_analyzer::analyze_with_cache_lsp(&project, &mut cache, lsp)?;
 
-    let dita_imported = if let Some(dita_path) = &dita {
-        let (concepts, skipped) = okf_dita::import_dita(dita_path)
-            .with_context(|| format!("failed to import DITA corpus at {}", dita_path.display()))?;
-        for skip in &skipped {
-            eprintln!("warning: skipped DITA topic {skip}");
-        }
-        let imported = concepts.len();
-        result.concepts.extend(concepts);
-        Some(imported)
-    } else {
-        None
+    let dita_import = match &dita {
+        Some(dita_path) => Some(import_dita_into(dita_path, &mut result.concepts)?),
+        None => None,
     };
+    let scan = source_scan(&result, dita_import.as_ref());
 
     // A config or endpoint failure here is captured rather than
     // propagated immediately: the analysis (and any DITA import) above
@@ -1075,7 +1166,9 @@ fn cmd_generate(
         &okf_generator::WriteOptions {
             source_revision: source_revision.as_deref(),
             clock: &clock,
-            discard_body_edits,
+            discard_body_edits: destructive.discard_body_edits,
+            scan: &scan,
+            prune: destructive.prune,
         },
     )?;
     // Only after the new bundle is in place (D12 rule 5): a failed run
@@ -1083,6 +1176,7 @@ fn cmd_generate(
     if !no_cache {
         cache.save(&cache_path)?;
     }
+    warn_scan_failures(&scan);
 
     if written.restored {
         println!(
@@ -1102,11 +1196,35 @@ fn cmd_generate(
         stats.reparsed,
         stats.reused
     );
-    if written.removed > 0 {
+    if !written.retired.is_empty() {
         println!(
-            "Removed {} stale file(s) left by concepts that no longer exist",
-            written.removed
+            "Retired {} gone from the source, kept as deprecated tombstones:",
+            counted(written.retired.len(), "concept", "concepts")
         );
+        for file in &written.retired {
+            println!("  {}/{file}", output.display());
+        }
+    }
+    if !written.revived.is_empty() {
+        println!(
+            "Restored {} whose concept is back:",
+            counted(written.revived.len(), "tombstone", "tombstones")
+        );
+        for file in &written.revived {
+            println!("  {}/{file}", output.display());
+        }
+    }
+    if !written.pruned.is_empty() {
+        println!(
+            "Deleted {} of concepts gone from the source (--prune):",
+            counted(written.pruned.len(), "file", "files")
+        );
+        for file in &written.pruned {
+            println!("  {}/{file}", output.display());
+        }
+    }
+    for warning in &written.warnings {
+        eprintln!("warning: {warning}");
     }
     if !written.discarded_bodies.is_empty() {
         println!(
@@ -1119,7 +1237,7 @@ fn cmd_generate(
             }
         );
         for file in &written.discarded_bodies {
-            println!("  {}", output.join(file).display());
+            println!("  {}/{file}", output.display());
         }
     }
     if let Some(enrich_stats) = enrich_stats {
@@ -1130,8 +1248,11 @@ fn cmd_generate(
             enrich_stats.reused
         );
     }
-    if let Some(imported) = dita_imported {
-        println!("Imported {imported} DITA topics as Document concepts");
+    if let Some(dita) = &dita_import {
+        println!(
+            "Imported {} DITA topics as Document concepts",
+            dita.imported
+        );
     }
     for (kind, count) in by_kind {
         println!("  {:<12} {count}", kind.as_str());
@@ -1192,12 +1313,11 @@ fn cmd_check_determinism(
         let (mut result, _) =
             okf_analyzer::analyze_with_cache_lsp_warmed(&project, &mut cache, lsp, warmup.clone())?;
 
-        if let Some(dita_path) = dita {
-            let (concepts, _) = okf_dita::import_dita(dita_path).with_context(|| {
-                format!("failed to import DITA corpus at {}", dita_path.display())
-            })?;
-            result.concepts.extend(concepts);
-        }
+        let dita_import = match dita {
+            Some(dita_path) => Some(import_dita_into(dita_path, &mut result.concepts)?),
+            None => None,
+        };
+        let scan = source_scan(&result, dita_import.as_ref());
 
         let dir = ScratchDir::new(&format!("determinism-run{}", i + 1));
         // No source_revision: this is a throwaway comparison between
@@ -1210,6 +1330,8 @@ fn cmd_check_determinism(
                 source_revision: None,
                 clock: &clock,
                 discard_body_edits: false,
+                scan: &scan,
+                prune: false,
             },
         )?;
         concept_count = result.concepts.len();
@@ -1320,11 +1442,13 @@ fn cmd_check_fresh(
     let mut cache = okf_analyzer::AnalysisCache::default();
     let (mut result, _) = okf_analyzer::analyze_with_cache_lsp(&project, &mut cache, lsp)?;
 
-    if let Some(dita_path) = dita {
-        let (concepts, _) = okf_dita::import_dita(dita_path)
-            .with_context(|| format!("failed to import DITA corpus at {}", dita_path.display()))?;
-        result.concepts.extend(concepts);
-    }
+    let dita_import = match dita {
+        Some(dita_path) => Some(import_dita_into(dita_path, &mut result.concepts)?),
+        None => None,
+    };
+    // Retirement runs as in a real `generate` (D6), so a concept that is
+    // gone shows up as a tombstone in the diff.
+    let scan = source_scan(&result, dita_import.as_ref());
 
     // Regenerate over a copy of the bundle, so the merge keeps what people
     // added and `generated.at` is kept for unchanged concepts, exactly as
@@ -1336,13 +1460,15 @@ fn cmd_check_fresh(
     // out of the root index.md comparison below (see its own docs for
     // why), so what's passed on this side is moot -- `None` avoids an
     // unnecessary git shell-out for a throwaway write.
-    okf_generator::write_bundle(
+    let written = okf_generator::write_bundle(
         &result.concepts,
         fresh.path(),
         &okf_generator::WriteOptions {
             source_revision: None,
             clock: &clock,
             discard_body_edits: false,
+            scan: &scan,
+            prune: false,
         },
     )
     .map_err(
@@ -1352,6 +1478,10 @@ fn cmd_check_fresh(
             Err(error) => error,
         },
     )?;
+    warn_scan_failures(&scan);
+    for warning in &written.warnings {
+        eprintln!("warning: {warning}");
+    }
 
     let diffs = diff_dirs(
         &existing,

@@ -12,12 +12,15 @@
 //! (`docs/migration-okf-03.md`, D4 and D12): okf-rs rewrites the keys and
 //! bodies it owns, keeps every other key byte for byte, and stops before
 //! writing anything when it can't do that safely. The new bundle is built
-//! next to the old one and swapped in only once it passes its check.
+//! next to the old one and swapped in only once it passes its check. A
+//! concept that is gone from the source keeps its file as a tombstone
+//! (D6, see the `retire` module).
 
 mod agents;
 mod existing;
 mod merge;
 mod problems;
+mod retire;
 mod swap;
 
 use anyhow::{anyhow, Result};
@@ -37,6 +40,7 @@ use swap::NewFile;
 
 pub use agents::write_agent_entrypoints;
 pub use problems::{Problem, RegenerationBlocked};
+pub use retire::SourceScan;
 
 /// The OKF spec version `okf-rs` writes (spec §12), declared once in the
 /// bundle root's `index.md` frontmatter.
@@ -64,14 +68,28 @@ pub struct WriteOptions<'a> {
     /// Overwrite bodies that were edited by hand instead of stopping
     /// (D12 rule 8). Each one is listed in [`WriteSummary::discarded_bodies`].
     pub discard_body_edits: bool,
+    /// What the run scanned, which decides whether the concepts missing
+    /// from it are retired (D6).
+    pub scan: &'a SourceScan,
+    /// `generate --prune`: delete the files of concepts that are gone,
+    /// tombstones included, instead of retiring them. Each one is listed in
+    /// [`WriteSummary::pruned`].
+    pub prune: bool,
 }
 
 /// What [`write_bundle`] did beyond writing the bundle itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteSummary {
-    /// Stale files removed: okf-rs's own output from an earlier run for
-    /// concepts (or whole kind directories) that no longer exist.
-    pub removed: usize,
+    /// Bundle-relative files of concepts that are gone from the source,
+    /// turned into tombstones in this run (D6).
+    pub retired: Vec<String>,
+    /// Bundle-relative files of tombstones whose concept came back,
+    /// restored in this run.
+    pub revived: Vec<String>,
+    /// Bundle-relative files deleted by [`WriteOptions::prune`].
+    pub pruned: Vec<String>,
+    /// Why concepts that are gone were left as they are, one message each.
+    pub warnings: Vec<String>,
     /// Bundle-relative files whose hand-edited body was overwritten,
     /// because of [`WriteOptions::discard_body_edits`].
     pub discarded_bodies: Vec<String>,
@@ -247,8 +265,10 @@ fn unique_by_kind_and_target<'a>(
 /// check is case-insensitive, because ids become file paths and the most
 /// common file systems ignore case.
 ///
-/// Files okf-rs wrote in an earlier run for concepts that no longer exist
-/// are left out of the new bundle; [`WriteSummary::removed`] counts them.
+/// The file of a concept that okf-rs wrote in an earlier run and that is
+/// now gone from the source becomes a tombstone, after a complete scan
+/// ([`WriteOptions::scan`], D6). With [`WriteOptions::prune`], it is
+/// deleted instead.
 pub fn write_bundle(
     concepts: &[Concept],
     output_dir: &Path,
@@ -275,12 +295,13 @@ pub fn write_bundle(
     let restored = swap::recover(&output, &shown)?;
     let existing = Existing::read(&output, &kind_dirs())?;
     let plan = plan(concepts, &existing, options, &shown)?;
-    if plan.removed == 0 && plan.moved == 0 && unchanged(&plan.written, &existing) {
+    if plan.removed == 0 && unchanged(&plan.written, &existing) {
         // Nothing to write: leave the bundle, and its timestamps, alone.
         return Ok(WriteSummary {
-            removed: 0,
+            warnings: plan.warnings,
             discarded_bodies: plan.discarded,
             restored,
+            ..WriteSummary::default()
         });
     }
 
@@ -303,7 +324,10 @@ pub fn write_bundle(
         return Err(error);
     }
     Ok(WriteSummary {
-        removed: plan.removed,
+        retired: plan.retired,
+        revived: plan.revived,
+        pruned: plan.pruned,
+        warnings: plan.warnings,
         discarded_bodies: plan.discarded,
         restored,
     })
@@ -368,9 +392,14 @@ fn kind_dirs() -> Vec<&'static str> {
 struct Plan<'e> {
     written: Vec<NewFile>,
     kept: Vec<&'e ExistingEntry>,
+    /// How many existing files the new bundle doesn't have: pruned files,
+    /// indexes okf-rs no longer writes, and files from okf-rs 0.8 whose
+    /// content now lives under another name.
     removed: usize,
-    /// Files from okf-rs 0.8 whose content now lives under another name.
-    moved: usize,
+    retired: Vec<String>,
+    revived: Vec<String>,
+    pruned: Vec<String>,
+    warnings: Vec<String>,
     discarded: Vec<String>,
 }
 
@@ -474,6 +503,7 @@ fn plan<'e>(
 
     // Files from okf-rs 0.8 whose content moves to another name.
     let mut moved: HashSet<String> = HashSet::new();
+    let mut revived = Vec::new();
     let mut pending = Vec::with_capacity(concepts.len());
     for concept in concepts {
         let relative = format!("{}.md", concept.id);
@@ -511,6 +541,11 @@ fn plan<'e>(
             {
                 discarded.push(relative.clone());
             }
+            if previous.entry.owner == Owner::CurrentConcept
+                && okf_parser::bundle::is_tombstone(&previous.mapping)
+            {
+                revived.push(relative.clone());
+            }
         }
         let frontmatter_type = concept.frontmatter_type();
         let description = plan_description(
@@ -543,11 +578,84 @@ fn plan<'e>(
         });
     }
 
-    // D5: one batched lookup for every concept that needs a change time.
+    // What else goes into the new bundle: every existing entry that isn't
+    // replaced. okf-rs's own files for concepts that are gone are decided
+    // by `retire` (D6).
+    let kind_dirs = kind_dirs();
+    let has_children: HashSet<&str> = existing
+        .entries
+        .iter()
+        .filter_map(|e| e.relative.rsplit_once('/').map(|(parent, _)| parent))
+        .collect();
+    let mut kept = Vec::new();
+    let mut gone = Vec::new();
+    let mut removed = 0;
+    for entry in &existing.entries {
+        let lower = entry.relative.to_lowercase();
+        if let Some(written) = written_paths.get(&lower) {
+            // The entry okf-rs replaces, or another spelled differently
+            // that okf-rs would otherwise drop without a word.
+            let replaced = existing
+                .get(written)
+                .is_some_and(|replaced| std::ptr::eq(replaced, entry));
+            if !replaced {
+                blocked.add(
+                    &entry.relative,
+                    Problem::CaseConflict {
+                        written: written.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+        if moved.contains(&lower) {
+            removed += 1;
+            continue;
+        }
+        let in_kind_dir = entry
+            .relative
+            .split_once('/')
+            .is_some_and(|(top, _)| kind_dirs.contains(&top));
+        if in_kind_dir && entry.owner == Owner::DirIndex {
+            // The index of a folder that has no concept left.
+            removed += 1;
+            continue;
+        }
+        if in_kind_dir && matches!(entry.owner, Owner::LegacyConcept | Owner::CurrentConcept) {
+            gone.push(entry);
+            continue;
+        }
+        // A directory is created for whatever ends up in it; only an empty
+        // one is copied as such.
+        if entry.entry_type == EntryType::Dir && has_children.contains(entry.relative.as_str()) {
+            continue;
+        }
+        kept.push(entry);
+    }
+
+    let retirement = retire::decide(
+        gone,
+        existing,
+        concepts,
+        options,
+        &mut blocked,
+        &mut discarded,
+    );
+    removed += retirement.pruned.len();
+    kept.extend(retirement.kept);
+
+    // D5: one batched lookup for every concept that needs a change time,
+    // and for the source file of every new tombstone.
     let mut files: Vec<&str> = pending
         .iter()
         .filter(|p| p.kept_at.is_none())
         .map(|p| p.concept.location.file.as_str())
+        .chain(
+            retirement
+                .tombstones
+                .iter()
+                .filter_map(|t| t.source.as_deref()),
+        )
         .filter(|file| !file.is_empty())
         .collect();
     files.sort_unstable();
@@ -570,6 +678,25 @@ fn plan<'e>(
                 content: format!("---\n{frontmatter}---\n{}", item.after),
             }),
             Err(error) => blocked.add(&item.relative, merge_problem(error)),
+        }
+    }
+    let mut retired = Vec::with_capacity(retirement.tombstones.len());
+    for tombstone in &retirement.tombstones {
+        let at = format_time(
+            tombstone
+                .source
+                .as_ref()
+                .and_then(|source| times.get(source))
+                .copied()
+                .unwrap_or_else(|| options.clock.fallback()),
+        );
+        let relative = &tombstone.previous.entry.relative;
+        match retire::render(tombstone, &at) {
+            Ok(file) => {
+                retired.push(relative.clone());
+                written.push(file);
+            }
+            Err(error) => blocked.add(relative, merge_problem(error)),
         }
     }
 
@@ -607,60 +734,6 @@ fn plan<'e>(
         Err(error) => blocked.add("index.md", merge_problem(error)),
     }
 
-    // What else goes into the new bundle: every existing entry that isn't
-    // replaced, except okf-rs's own files for concepts that are gone.
-    let kind_dirs = kind_dirs();
-    let has_children: HashSet<&str> = existing
-        .entries
-        .iter()
-        .filter_map(|e| e.relative.rsplit_once('/').map(|(parent, _)| parent))
-        .collect();
-    let mut kept = Vec::new();
-    let mut removed = 0;
-    let mut moved_away = 0;
-    for entry in &existing.entries {
-        let lower = entry.relative.to_lowercase();
-        if let Some(written) = written_paths.get(&lower) {
-            // The entry okf-rs replaces, or another spelled differently
-            // that okf-rs would otherwise drop without a word.
-            let replaced = existing
-                .get(written)
-                .is_some_and(|replaced| std::ptr::eq(replaced, entry));
-            if !replaced {
-                blocked.add(
-                    &entry.relative,
-                    Problem::CaseConflict {
-                        written: written.clone(),
-                    },
-                );
-            }
-            continue;
-        }
-        if moved.contains(&lower) {
-            moved_away += 1;
-            continue;
-        }
-        let in_kind_dir = entry
-            .relative
-            .split_once('/')
-            .is_some_and(|(top, _)| kind_dirs.contains(&top));
-        if in_kind_dir
-            && matches!(
-                entry.owner,
-                Owner::LegacyConcept | Owner::CurrentConcept | Owner::DirIndex
-            )
-        {
-            removed += 1;
-            continue;
-        }
-        // A directory is created for whatever ends up in it; only an empty
-        // one is copied as such.
-        if entry.entry_type == EntryType::Dir && has_children.contains(entry.relative.as_str()) {
-            continue;
-        }
-        kept.push(entry);
-    }
-
     // D12 rule 4: relative paths in files from okf-rs 0.8.
     let new_paths = PathSet::new(
         written.iter().map(|f| f.relative.clone()).chain(
@@ -670,22 +743,34 @@ fn plan<'e>(
                 .map(|e| e.relative.clone()),
         ),
     );
-    for item in &pending {
-        if let Some(previous) = &item.previous {
-            if previous.entry.owner == Owner::LegacyConcept {
-                ambiguous_paths(&item.relative, &previous.mapping, &new_paths, &mut blocked);
-            }
+    let rewritten = pending
+        .iter()
+        .filter_map(|item| Some((item.relative.as_str(), item.previous.as_ref()?)))
+        .chain(
+            retirement
+                .tombstones
+                .iter()
+                .map(|t| (t.previous.entry.relative.as_str(), &t.previous)),
+        );
+    for (relative, previous) in rewritten {
+        if previous.entry.owner == Owner::LegacyConcept {
+            ambiguous_paths(relative, &previous.mapping, &new_paths, &mut blocked);
         }
     }
 
     if !blocked.is_empty() {
         return Err(blocked.into());
     }
+    retired.sort();
+    revived.sort();
     Ok(Plan {
         written,
         kept,
         removed,
-        moved: moved_away,
+        retired,
+        revived,
+        pruned: retirement.pruned,
+        warnings: retirement.warnings,
         discarded,
     })
 }
@@ -950,7 +1035,19 @@ fn render_concept_frontmatter(
         .previous
         .as_ref()
         .is_some_and(|p| p.entry.owner == Owner::LegacyConcept);
-    let owned = move |key: &str| concept_key_is_owned(key, legacy);
+    // A tombstone whose concept is back: okf-rs removes the keys it set
+    // when it retired it (D6).
+    let (status, superseded_by) = item
+        .previous
+        .as_ref()
+        .filter(|p| p.entry.owner == Owner::CurrentConcept)
+        .and_then(|p| retire::set_on_retirement(&p.mapping))
+        .unwrap_or_default();
+    let owned = move |key: &str| {
+        concept_key_is_owned(key, legacy)
+            || (status && key == "status")
+            || (superseded_by && key == "superseded_by")
+    };
     merge::merge(
         item.previous.as_ref().map(|p| p.yaml.as_str()),
         &slots,
@@ -1112,6 +1209,15 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap()
     }
 
+    /// A scan with no project behind it: nothing can be retired, since
+    /// the bundle records no revision.
+    fn no_project(output: &Path) -> SourceScan {
+        SourceScan {
+            root: output.join(".no-project"),
+            ..SourceScan::default()
+        }
+    }
+
     fn write_at(concepts: &[Concept], output: &Path, day: u32) -> Result<WriteSummary> {
         let clock = ChangeClock::fixed(time(day));
         write_bundle(
@@ -1121,6 +1227,8 @@ mod tests {
                 source_revision: None,
                 clock: &clock,
                 discard_body_edits: false,
+                scan: &no_project(output),
+                prune: false,
             },
         )
     }
@@ -1138,8 +1246,113 @@ mod tests {
                 source_revision: None,
                 clock: &clock,
                 discard_body_edits: true,
+                scan: &no_project(output),
+                prune: false,
             },
         )
+    }
+
+    /// A git repository standing in for the project, so concepts can be
+    /// retired (D6): the bundle records its `HEAD`.
+    struct Repo {
+        dir: tempfile::TempDir,
+    }
+
+    impl Repo {
+        fn new(files: &[(&str, &str)]) -> Repo {
+            let repo = Repo {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "user.name", "okf-rs tests"]);
+            repo.git(&["config", "user.email", "tests@example.invalid"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            for (path, content) in files {
+                repo.put(path, content);
+            }
+            repo.commit("initial");
+            repo
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(self.root())
+                .output()
+                .expect("failed to run git");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        }
+
+        fn put(&self, path: &str, content: &str) {
+            let path = self.root().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "--allow-empty", "-m", message]);
+        }
+
+        fn head(&self) -> String {
+            okf_core::git::head_revision(self.root()).unwrap()
+        }
+
+        /// A complete scan of `files`.
+        fn scan(&self, files: &[&str]) -> SourceScan {
+            SourceScan {
+                root: self.root().to_path_buf(),
+                files: files.iter().map(|f| f.to_string()).collect(),
+                ..SourceScan::default()
+            }
+        }
+    }
+
+    struct Run<'a> {
+        repo: &'a Repo,
+        scan: SourceScan,
+        day: u32,
+        prune: bool,
+        discard: bool,
+    }
+
+    impl<'a> Run<'a> {
+        fn new(repo: &'a Repo, files: &[&str]) -> Run<'a> {
+            Run {
+                repo,
+                scan: repo.scan(files),
+                day: 1,
+                prune: false,
+                discard: false,
+            }
+        }
+
+        fn write(&self, concepts: &[Concept], output: &Path) -> Result<WriteSummary> {
+            let clock = ChangeClock::fixed(time(self.day));
+            let head = self.repo.head();
+            write_bundle(
+                concepts,
+                output,
+                &WriteOptions {
+                    source_revision: Some(&head),
+                    clock: &clock,
+                    discard_body_edits: self.discard,
+                    scan: &self.scan,
+                    prune: self.prune,
+                },
+            )
+        }
+    }
+
+    /// The frontmatter of a bundle file, parsed.
+    fn frontmatter_of(output: &Path, relative: &str) -> Mapping {
+        let text = read(output, relative);
+        okf_parser::frontmatter::read(&text).unwrap().0
     }
 
     /// Every file under `dir`, with its bytes.
@@ -1301,6 +1514,8 @@ mod tests {
                 source_revision: Some("abc123def456"),
                 clock: &clock,
                 discard_body_edits: false,
+                scan: &no_project(dir.path()),
+                prune: false,
             },
         )
         .unwrap();
@@ -1612,43 +1827,510 @@ mod tests {
         );
     }
 
+    const AUTH: &str = "pub fn kept() {}\npub fn old_name() {}\npub struct Gone;\n";
+
+    fn auth_concepts() -> Vec<Concept> {
+        vec![
+            concept(ConceptKind::Module, "auth", "auth", "src/auth.rs"),
+            concept(ConceptKind::Function, "kept", "auth.kept", "src/auth.rs"),
+            concept(
+                ConceptKind::Function,
+                "old_name",
+                "auth.old_name",
+                "src/auth.rs",
+            ),
+            concept(ConceptKind::Class, "Gone", "auth.Gone", "src/auth.rs"),
+        ]
+    }
+
+    /// §6.6 B: a removed function becomes a tombstone that keeps the
+    /// metadata people added, and leaves the code model.
     #[test]
-    fn regenerating_removes_files_of_concepts_that_no_longer_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let module = concept(ConceptKind::Module, "auth", "auth", "src/auth.rs");
-        let old = concept(
-            ConceptKind::Function,
-            "old_name",
-            "auth.old_name",
-            "src/auth.rs",
+    fn a_concept_that_is_gone_becomes_a_tombstone() {
+        let repo = Repo::new(&[("src/auth.rs", AUTH)]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let mut run = Run::new(&repo, &["src/auth.rs"]);
+        let first = run.write(&auth_concepts(), out).unwrap();
+        assert!(first.retired.is_empty() && first.warnings.is_empty());
+        edit(
+            out,
+            "functions/auth/old_name.md",
+            "\n---\n",
+            "\nstatus: stable\nverified:\n  - by: human:ana\n    at: \"2026-01-01T13:00:00Z\"\nx-team: auth\n---\n",
         );
-        let kept = concept(ConceptKind::Function, "kept", "auth.kept", "src/auth.rs");
-        let gone = concept(ConceptKind::Class, "Gone", "auth.Gone", "src/auth.rs");
-        let first = write(&[module.clone(), old, kept.clone(), gone], dir.path()).unwrap();
-        assert_eq!(first.removed, 0);
-        assert!(dir.path().join("functions/auth/old_name.md").exists());
-        assert!(dir.path().join("classes/auth/Gone.md").exists());
 
-        let renamed = concept(
-            ConceptKind::Function,
-            "new_name",
-            "auth.new_name",
-            "src/auth.rs",
+        repo.put("src/auth.rs", "pub fn kept() {}\n");
+        repo.commit("remove old_name and Gone");
+        run.day = 2;
+        let second = run.write(&auth_concepts()[..2], out).unwrap();
+        assert_eq!(
+            second.retired,
+            ["classes/auth/Gone.md", "functions/auth/old_name.md"]
         );
-        let second = write(&[module, kept, renamed], dir.path()).unwrap();
+        assert!(second.warnings.is_empty(), "{:?}", second.warnings);
 
-        assert!(!dir.path().join("functions/auth/old_name.md").exists());
-        assert!(dir.path().join("functions/auth/new_name.md").exists());
-        assert!(dir.path().join("functions/auth/kept.md").exists());
-        // The last class is gone: its file, the kind's index, and the
-        // now-empty directories all go.
-        assert!(!dir.path().join("classes").exists());
-        assert_eq!(second.removed, 3, "old_name.md, Gone.md, classes/index.md");
-        assert!(!read(dir.path(), "index.md").contains("classes"));
+        let tombstone = read(out, "functions/auth/old_name.md");
+        let expected_body = "\n# Deprecated\n\n`old_name` is no longer in the source code. It was in `src/auth.rs`.\n";
+        assert!(
+            tombstone.ends_with(&format!("---\n{expected_body}")),
+            "{tombstone}"
+        );
+        assert!(
+            tombstone.starts_with(
+                "---\ntype: Rust Function\ntitle: old_name\ngenerated:\n  by: okf-rs/"
+            ),
+            "{tombstone}"
+        );
+        assert!(
+            tombstone.contains(&format!(
+                "  at: \"2026-01-02T12:00:00Z\"\nstatus: deprecated\nx-okf-rs-retired: removed\nx-okf-rs-body-hash: {}\nverified:\n  - by: human:ana\n    at: \"2026-01-01T13:00:00Z\"\nx-team: auth\n---\n",
+                digest::body_hash(expected_body)
+            )),
+            "{tombstone}"
+        );
+        for gone in [
+            "x-okf-rs-source",
+            "x-okf-rs-fingerprint",
+            "x-okf-rs-relationships",
+            "superseded_by",
+            "status: stable",
+        ] {
+            assert!(!tombstone.contains(gone), "{gone} in {tombstone}");
+        }
+
+        // The last class is gone: its index goes, its tombstone stays, and
+        // the root index no longer lists the folder.
+        assert!(out.join("classes/auth/Gone.md").exists());
+        assert!(!out.join("classes/index.md").exists());
+        assert!(!read(out, "index.md").contains("classes"));
+        assert!(!read(out, "functions/index.md").contains("old_name"));
+
+        // Readers leave tombstones out.
+        let ids: Vec<String> = okf_parser::read_bundle(out)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["functions/auth/kept", "modules/auth"]);
+
+        // A tombstone is kept as it is by later runs.
+        let before = snapshot(out);
+        run.day = 3;
+        let third = run.write(&auth_concepts()[..2], out).unwrap();
+        assert!(third.retired.is_empty());
+        assert_eq!(snapshot(out), before);
+    }
+
+    /// §6.6 A: a renamed source file gives `superseded_by` to the
+    /// concept's new file.
+    #[test]
+    fn a_renamed_source_file_supersedes_the_old_concepts() {
+        let repo = Repo::new(&[("src/old.rs", "pub fn f() {}\npub fn g() {}\n")]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let in_file = |module: &str, file: &str| {
+            vec![
+                concept(ConceptKind::Module, module, module, file),
+                concept(ConceptKind::Function, "f", &format!("{module}.f"), file),
+                concept(ConceptKind::Function, "g", &format!("{module}.g"), file),
+            ]
+        };
+        Run::new(&repo, &["src/old.rs"])
+            .write(&in_file("old", "src/old.rs"), out)
+            .unwrap();
+        edit(
+            out,
+            "functions/old/f.md",
+            "\n---\n",
+            "\nverified:\n  - by: human:ana\n    at: \"2026-01-01T13:00:00Z\"\n---\n",
+        );
+
+        repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+        let mut renamed = in_file("new", "src/new.rs");
+        // `g` is gone from the renamed file.
+        renamed.pop();
+        let summary = Run::new(&repo, &["src/new.rs"])
+            .write(&renamed, out)
+            .unwrap();
+        assert_eq!(
+            summary.retired,
+            ["functions/old/f.md", "functions/old/g.md", "modules/old.md"]
+        );
+
+        let f = read(out, "functions/old/f.md");
+        assert!(
+            f.contains("\nstatus: deprecated\nsuperseded_by: /functions/new/f.md\nx-okf-rs-retired: renamed\n"),
+            "{f}"
+        );
+        assert!(f.contains("\nverified:\n  - by: human:ana\n"), "{f}");
+        assert!(
+            f.ends_with("\n# Deprecated\n\n`f` moved to [f](../../functions/new/f.md) when `src/old.rs` was renamed to `src/new.rs`.\n"),
+            "{f}"
+        );
+        // The module's title follows the file name: it is the only module
+        // of the new file.
+        let module = frontmatter_of(out, "modules/old.md");
+        assert_eq!(
+            values::string(module.get("superseded_by")),
+            Some("/modules/new.md")
+        );
+        // No replacement is certain for `g`.
+        let g = frontmatter_of(out, "functions/old/g.md");
+        assert_eq!(values::string(g.get(keys::RETIRED)), Some("removed"));
+        assert!(g.get("superseded_by").is_none());
+    }
+
+    /// §6.6 C: a branch switch, an incomplete scan, and a source file that
+    /// isn't scanned retire nothing.
+    #[test]
+    fn nothing_is_retired_when_the_concept_may_only_be_absent() {
+        let repo = Repo::new(&[("src/auth.rs", AUTH)]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        repo.put("src/auth.rs", "pub fn kept() {}\npub fn old_name() {}\n");
+        repo.commit("second");
+        Run::new(&repo, &["src/auth.rs"])
+            .write(&auth_concepts()[..3], out)
+            .unwrap();
+        let old_name = read(out, "functions/auth/old_name.md");
+
+        // An incomplete scan.
+        let mut run = Run::new(&repo, &["src/auth.rs", "src/other.rs"]);
+        run.scan.failures = vec![(
+            "src/other.rs".to_string(),
+            "has a syntax error at line 3".to_string(),
+        )];
+        let summary = run.write(&auth_concepts()[..2], out).unwrap();
+        assert!(summary.retired.is_empty());
+        assert_eq!(read(out, "functions/auth/old_name.md"), old_name);
+        assert_eq!(
+            summary.warnings,
+            ["1 concept is missing from the source, but nothing is retired after an incomplete scan. Their files were left as they are."]
+        );
+
+        // A source file that still exists but isn't scanned.
+        repo.put("src/excluded.rs", "pub fn hidden() {}\n");
+        repo.commit("third");
+        let mut with_excluded = auth_concepts()[..3].to_vec();
+        with_excluded.push(concept(
+            ConceptKind::Function,
+            "hidden",
+            "excluded.hidden",
+            "src/excluded.rs",
+        ));
+        Run::new(&repo, &["src/auth.rs", "src/excluded.rs"])
+            .write(&with_excluded, out)
+            .unwrap();
+        let hidden = read(out, "functions/excluded/hidden.md");
+        let summary = Run::new(&repo, &["src/auth.rs"])
+            .write(&auth_concepts()[..3], out)
+            .unwrap();
+        assert!(summary.retired.is_empty());
+        assert_eq!(read(out, "functions/excluded/hidden.md"), hidden);
+        assert_eq!(summary.warnings.len(), 1);
+        assert!(
+            summary.warnings[0].starts_with(
+                "1 concept file was left as it is, because its source wasn't scanned in this run"
+            ) && summary.warnings[0].ends_with("deletes them:\n  functions/excluded/hidden.md"),
+            "{:?}",
+            summary.warnings
+        );
+
+        // A branch switch: the bundle's commit isn't an ancestor of HEAD.
+        repo.git(&["checkout", "-q", "HEAD~2"]);
+        let summary = Run::new(&repo, &["src/auth.rs"])
+            .write(&auth_concepts()[..2], out)
+            .unwrap();
+        assert!(summary.retired.is_empty());
+        assert_eq!(read(out, "functions/auth/old_name.md"), old_name);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("which isn't an ancestor of HEAD")),
+            "{:?}",
+            summary.warnings
+        );
+
+        // Outside the repository, git can't tell; and once the bundle
+        // records no commit, nothing is retired either.
+        let summary = write(&auth_concepts()[..2], out).unwrap();
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("git can't tell whether")),
+            "{:?}",
+            summary.warnings
+        );
+        let summary = write(&auth_concepts()[..2], out).unwrap();
+        assert!(summary.retired.is_empty());
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("the bundle doesn't record the commit")),
+            "{:?}",
+            summary.warnings
+        );
+    }
+
+    /// §6.6: a tombstone whose concept comes back is restored, without the
+    /// keys okf-rs set when it retired it.
+    #[test]
+    fn a_tombstone_whose_concept_comes_back_is_restored() {
+        let repo = Repo::new(&[("src/auth.rs", AUTH)]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let run = Run::new(&repo, &["src/auth.rs"]);
+        run.write(&auth_concepts(), out).unwrap();
+        let original = read(out, "functions/auth/old_name.md");
+        run.write(&auth_concepts()[..2], out).unwrap();
+        // A person adds a note and a replacement to the tombstone.
+        edit(
+            out,
+            "functions/auth/old_name.md",
+            "\nstatus: deprecated\n",
+            "\nsuperseded_by: /functions/auth/kept.md\nstatus: deprecated\n",
+        );
+        edit(
+            out,
+            "classes/auth/Gone.md",
+            "\n---\n",
+            "\nx-note: kept\n---\n",
+        );
+
+        let summary = run.write(&auth_concepts(), out).unwrap();
+        assert_eq!(
+            summary.revived,
+            ["classes/auth/Gone.md", "functions/auth/old_name.md"]
+        );
+        assert!(summary.retired.is_empty());
+        let gone = read(out, "classes/auth/Gone.md");
+        assert!(gone.contains("\nx-note: kept\n"), "{gone}");
+        for removed in ["status:", "x-okf-rs-retired", "Deprecated"] {
+            assert!(!gone.contains(removed), "{removed} in {gone}");
+        }
+        // okf-rs didn't write that `superseded_by`: it stays.
+        let old_name = read(out, "functions/auth/old_name.md");
+        assert!(
+            old_name.contains("\nsuperseded_by: /functions/auth/kept.md\n"),
+            "{old_name}"
+        );
+        assert_eq!(
+            old_name.replace("superseded_by: /functions/auth/kept.md\n", ""),
+            original
+        );
     }
 
     #[test]
-    fn pruning_keeps_files_okf_rs_did_not_write() {
+    fn a_renamed_concept_that_comes_back_loses_its_superseded_by() {
+        let repo = Repo::new(&[("src/old.rs", "pub fn f() {}\n")]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let f = |module: &str| {
+            concept(
+                ConceptKind::Function,
+                "f",
+                &format!("{module}.f"),
+                &format!("src/{module}.rs"),
+            )
+        };
+        Run::new(&repo, &["src/old.rs"])
+            .write(&[f("old")], out)
+            .unwrap();
+        let original = read(out, "functions/old/f.md");
+        repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+        Run::new(&repo, &["src/new.rs"])
+            .write(&[f("new")], out)
+            .unwrap();
+        assert!(read(out, "functions/old/f.md").contains("superseded_by"));
+
+        // Back to the committed name: compared with the commit the bundle
+        // records, nothing was renamed, so `new/f` is simply gone.
+        repo.git(&["mv", "src/new.rs", "src/old.rs"]);
+        let summary = Run::new(&repo, &["src/old.rs"])
+            .write(&[f("old")], out)
+            .unwrap();
+        assert_eq!(summary.revived, ["functions/old/f.md"]);
+        assert_eq!(summary.retired, ["functions/new/f.md"]);
+        assert_eq!(read(out, "functions/old/f.md"), original);
+        assert!(read(out, "functions/new/f.md").contains("\nx-okf-rs-retired: removed\n"));
+    }
+
+    /// §6.6: retiring a concept whose body was edited by hand stops, until
+    /// the edit is discarded.
+    #[test]
+    fn retiring_an_edited_body_stops_until_discarded() {
+        let repo = Repo::new(&[("src/auth.rs", AUTH)]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let mut run = Run::new(&repo, &["src/auth.rs"]);
+        run.write(&auth_concepts()[..3], out).unwrap();
+        edit(
+            out,
+            "functions/auth/old_name.md",
+            "# Signature",
+            "# Signature\n\nMy notes.\n",
+        );
+        let before = snapshot(out);
+
+        let error = blocked(run.write(&auth_concepts()[..2], out).unwrap_err());
+        assert_eq!(
+            error.problems()["functions/auth/old_name.md"],
+            [Problem::BodyEdited {
+                hash_missing: false
+            }]
+        );
+        assert_unchanged(out, &before);
+
+        run.discard = true;
+        let summary = run.write(&auth_concepts()[..2], out).unwrap();
+        assert_eq!(summary.retired, ["functions/auth/old_name.md"]);
+        assert_eq!(summary.discarded_bodies, ["functions/auth/old_name.md"]);
+        assert!(!read(out, "functions/auth/old_name.md").contains("My notes"));
+    }
+
+    /// §6.6: `--prune` deletes tombstones and stale files, and lists them.
+    #[test]
+    fn prune_deletes_tombstones_and_stale_files() {
+        let repo = Repo::new(&[
+            ("src/auth.rs", AUTH),
+            ("src/excluded.rs", "pub fn hidden() {}\n"),
+        ]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        let mut all = auth_concepts();
+        all.push(concept(
+            ConceptKind::Function,
+            "hidden",
+            "excluded.hidden",
+            "src/excluded.rs",
+        ));
+        Run::new(&repo, &["src/auth.rs", "src/excluded.rs"])
+            .write(&all, out)
+            .unwrap();
+        // `Gone` becomes a tombstone; `hidden` is left, since its source
+        // isn't scanned.
+        Run::new(&repo, &["src/auth.rs"])
+            .write(&auth_concepts()[..3], out)
+            .unwrap();
+        assert!(read(out, "classes/auth/Gone.md").contains("x-okf-rs-retired"));
+        fs::write(
+            out.join("functions/notes.md"),
+            "---\ntype: Note\n---\nMine.\n",
+        )
+        .unwrap();
+
+        // `old_name` is gone too: pruned, not retired.
+        let mut run = Run::new(&repo, &["src/auth.rs"]);
+        run.prune = true;
+        let summary = run.write(&auth_concepts()[..2], out).unwrap();
+        assert_eq!(
+            summary.pruned,
+            [
+                "classes/auth/Gone.md",
+                "functions/auth/old_name.md",
+                "functions/excluded/hidden.md"
+            ]
+        );
+        assert!(summary.retired.is_empty());
+        assert!(!out.join("classes").exists());
+        assert!(!out.join("functions/excluded").exists());
+        assert!(!out.join("functions/auth/old_name.md").exists());
+        assert_eq!(
+            read(out, "functions/notes.md"),
+            "---\ntype: Note\n---\nMine.\n"
+        );
+
+        // `--prune` needs a complete scan.
+        Run::new(&repo, &["src/auth.rs"])
+            .write(&auth_concepts(), out)
+            .unwrap();
+        let before = snapshot(out);
+        run.scan.failures = vec![(
+            "src/auth.rs".to_string(),
+            "has a syntax error at line 1".to_string(),
+        )];
+        let error = blocked(run.write(&auth_concepts()[..2], out).unwrap_err());
+        assert_eq!(
+            error.source_problems()["src/auth.rs"],
+            [Problem::IncompleteScan {
+                reason: "has a syntax error at line 1".to_string(),
+                prune: true
+            }]
+        );
+        assert_unchanged(out, &before);
+    }
+
+    /// D6 on the upgrade run: a 0.8 concept whose source file still exists
+    /// but isn't scanned stops the run, `--prune` deletes it, and an
+    /// incomplete scan stops it too.
+    #[test]
+    fn the_upgrade_stops_on_a_source_that_is_not_scanned() {
+        let repo = Repo::new(&[("src/legacy.rs", "pub fn old() {}\n")]);
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        fs::create_dir_all(out.join("functions/legacy")).unwrap();
+        let legacy = "---\ntype: Rust Function\ntitle: old\nresource: src/legacy.rs#L1\ngenerated:\n  by: okf-rs/0.8.0\nverified:\n  - by: human:ana\n    at: 2025-06-01\n---\n\n# Signature\n\n`fn old()`\n";
+        fs::write(out.join("functions/legacy/old.md"), legacy).unwrap();
+        let before = snapshot(out);
+        let run = Run::new(&repo, &[]);
+        let error = blocked(run.write(&[], out).unwrap_err());
+        assert_eq!(
+            error.problems()["functions/legacy/old.md"],
+            [Problem::NoLongerScanned {
+                source: "src/legacy.rs".to_string(),
+                dita: false
+            }]
+        );
+        assert_unchanged(out, &before);
+
+        let mut incomplete = Run::new(&repo, &["src/legacy.rs"]);
+        incomplete.scan.failures = vec![(
+            "src/legacy.rs".to_string(),
+            "could not be read: denied".to_string(),
+        )];
+        let error = blocked(incomplete.write(&[], out).unwrap_err());
+        assert_eq!(
+            error.source_problems()["src/legacy.rs"],
+            [Problem::IncompleteScan {
+                reason: "could not be read: denied".to_string(),
+                prune: false
+            }]
+        );
+        assert_unchanged(out, &before);
+
+        // The source file is gone: a `removed` tombstone that keeps
+        // `verified` and drops `resource`.
+        fs::remove_file(repo.root().join("src/legacy.rs")).unwrap();
+        let summary = run.write(&[], out).unwrap();
+        assert_eq!(summary.retired, ["functions/legacy/old.md"]);
+        let tombstone = read(out, "functions/legacy/old.md");
+        assert!(
+            tombstone.contains("\nx-okf-rs-retired: removed\n"),
+            "{tombstone}"
+        );
+        assert!(
+            tombstone.contains("\nverified:\n  - by: human:ana\n    at: 2025-06-01\n"),
+            "{tombstone}"
+        );
+        assert!(!tombstone.contains("resource:"), "{tombstone}");
+
+        // With `--prune`, the 0.8 file of a source that isn't scanned is
+        // deleted.
+        fs::write(out.join("functions/legacy/old.md"), legacy).unwrap();
+        repo.put("src/legacy.rs", "pub fn old() {}\n");
+        let mut prune = Run::new(&repo, &[]);
+        prune.prune = true;
+        let summary = prune.write(&[], out).unwrap();
+        assert_eq!(summary.pruned, ["functions/legacy/old.md"]);
+        assert!(!out.join("functions").exists());
+    }
+
+    #[test]
+    fn regenerating_keeps_files_okf_rs_did_not_write() {
         let dir = tempfile::tempdir().unwrap();
         let f = concept(ConceptKind::Function, "f", "auth.f", "src/auth.rs");
         write(std::slice::from_ref(&f), dir.path()).unwrap();
@@ -1678,13 +2360,31 @@ mod tests {
         }
         fs::create_dir_all(dir.path().join("empty/inner")).unwrap();
 
-        let summary = write(&[f], dir.path()).unwrap();
-
-        assert_eq!(summary.removed, 0);
+        let summary = write(std::slice::from_ref(&f), dir.path()).unwrap();
+        assert_eq!(summary, WriteSummary::default());
         for (path, content) in user_files {
             assert_eq!(read(dir.path(), path), content, "{path} changed");
         }
         assert!(dir.path().join("empty/inner").is_dir());
+
+        // `--prune` never deletes them either.
+        let clock = ChangeClock::fixed(time(1));
+        let summary = write_bundle(
+            &[f],
+            dir.path(),
+            &WriteOptions {
+                source_revision: None,
+                clock: &clock,
+                discard_body_edits: false,
+                scan: &no_project(dir.path()),
+                prune: true,
+            },
+        )
+        .unwrap();
+        assert!(summary.pruned.is_empty(), "{:?}", summary.pruned);
+        for (path, content) in user_files {
+            assert_eq!(read(dir.path(), path), content, "{path} changed");
+        }
     }
 
     #[test]
@@ -2089,7 +2789,7 @@ mod tests {
         let concepts = [first, second];
 
         let summary = write(&concepts, out).unwrap();
-        assert_eq!(summary.removed, 0);
+        assert!(summary.retired.is_empty() && summary.pruned.is_empty());
         assert!(!out.join("functions/util/log.md").exists());
         let log2 = read(out, "functions/util/log-2.md");
         let log3 = read(out, "functions/util/log-3.md");

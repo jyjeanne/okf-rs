@@ -116,6 +116,9 @@ fn score(entry: &SearchEntry, query: &str) -> Option<u32> {
 
 fn parse_entry(id: String, content: &str) -> Option<SearchEntry> {
     let (mapping, _) = okf_parser::frontmatter::read(content)?;
+    if okf_parser::bundle::is_tombstone(&mapping) {
+        return None;
+    }
 
     let concept_type = okf_parser::bundle::concept_type(&mapping)?.to_string();
     let title = okf_parser::values::string(mapping.get("title"))
@@ -179,6 +182,28 @@ mod tests {
         assert_eq!(index.search("security").len(), 1);
         assert_eq!(index.search("function").len(), 1);
         assert!(index.search("nonexistent").is_empty());
+    }
+
+    #[test]
+    fn leaves_tombstones_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "functions/verify.md",
+            "---\ntype: Rust Function\ntitle: verify\n---\n",
+        );
+        write(
+            dir.path(),
+            "functions/verify_old.md",
+            "---\ntype: Rust Function\ntitle: verify_old\nstatus: deprecated\nx-okf-rs-retired: renamed\nsuperseded_by: /functions/verify.md\n---\n",
+        );
+        let index = SearchIndex::build(dir.path()).unwrap();
+        let ids: Vec<&str> = index
+            .search("verify")
+            .iter()
+            .map(|hit| hit.entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["functions/verify"]);
     }
 
     #[test]

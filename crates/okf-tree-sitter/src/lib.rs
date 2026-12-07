@@ -187,6 +187,12 @@ pub struct FileExtraction {
     /// Type facts for receiver-type resolution (Rust only so far).
     #[serde(default)]
     pub types: TypeFacts,
+    /// The 1-based line of the first syntax error Tree-sitter found, if
+    /// any. The concepts around it are still extracted, but a file with a
+    /// syntax error may be missing some, so `generate` retires nothing in
+    /// a run that has one (`docs/migration-okf-03.md`, D6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_error: Option<usize>,
 }
 
 /// Parses `file` and extracts its concepts and call candidates, reading its

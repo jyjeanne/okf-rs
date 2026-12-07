@@ -2,6 +2,27 @@ use okf_parser::{Concept, ConceptKind, Language, Location, RelationKind, Relatio
 use std::ops::Range;
 use tree_sitter::Node;
 
+/// The 1-based line of the first syntax error under `root`: an `ERROR`
+/// node, or a node the parser had to insert (`MISSING`). `None` when the
+/// tree parsed cleanly.
+pub fn first_syntax_error(root: Node) -> Option<usize> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut node = root;
+    loop {
+        if node.is_error() || node.is_missing() {
+            return Some(node.start_position().row + 1);
+        }
+        let mut cursor = node.walk();
+        let next = node.children(&mut cursor).find(|child| child.has_error());
+        match next {
+            Some(child) => node = child,
+            None => return Some(node.start_position().row + 1),
+        }
+    }
+}
+
 pub fn node_text<'a>(src: &'a str, node: Node) -> &'a str {
     &src[node.byte_range()]
 }
@@ -207,6 +228,22 @@ mod tests {
         tree.root_node()
             .descendant_for_byte_range(byte, byte)
             .expect("no node at byte")
+    }
+
+    #[test]
+    fn first_syntax_error_names_the_line_of_the_first_error() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let clean = parser.parse("fn a() {}\nfn b() {}\n", None).unwrap();
+        assert_eq!(first_syntax_error(clean.root_node()), None);
+        let broken = parser
+            .parse("fn a() {}\n\nfn b( {\n}\nfn c() {}\n", None)
+            .unwrap();
+        assert_eq!(first_syntax_error(broken.root_node()), Some(3));
+        let missing = parser.parse("fn a() {\n", None).unwrap();
+        assert!(first_syntax_error(missing.root_node()).is_some());
     }
 
     #[test]

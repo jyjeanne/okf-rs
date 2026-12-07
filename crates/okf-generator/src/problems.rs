@@ -30,6 +30,14 @@ pub enum Problem {
     /// The file's path differs only in case from `written`, a path okf-rs
     /// writes, on a file system that tells them apart.
     CaseConflict { written: String },
+    /// A source file the scan couldn't cover, on a run that retires or
+    /// deletes concepts and so needs a complete scan (D6): the upgrade run,
+    /// or `--prune` (`prune` is true).
+    IncompleteScan { reason: String, prune: bool },
+    /// On the upgrade run, a concept file from okf-rs 0.8 whose source file
+    /// still exists but wasn't scanned (D6). `dita` when it is a DITA topic
+    /// and the run imported no DITA corpus.
+    NoLongerScanned { source: String, dita: bool },
 }
 
 /// The error `write_bundle` returns when it finds at least one
@@ -40,6 +48,8 @@ pub struct RegenerationBlocked {
     output: String,
     /// Problems by bundle-relative file.
     problems: BTreeMap<String, Vec<Problem>>,
+    /// Problems by source file, relative to the project root.
+    sources: BTreeMap<String, Vec<Problem>>,
 }
 
 impl RegenerationBlocked {
@@ -47,6 +57,7 @@ impl RegenerationBlocked {
         RegenerationBlocked {
             output,
             problems: BTreeMap::new(),
+            sources: BTreeMap::new(),
         }
     }
 
@@ -57,13 +68,26 @@ impl RegenerationBlocked {
             .push(problem);
     }
 
+    /// A problem in a source file of the project, not in the bundle.
+    pub(crate) fn add_source(&mut self, file: &str, problem: Problem) {
+        self.sources
+            .entry(file.to_string())
+            .or_default()
+            .push(problem);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.problems.is_empty()
+        self.problems.is_empty() && self.sources.is_empty()
     }
 
     /// The problems, by bundle-relative file.
     pub fn problems(&self) -> &BTreeMap<String, Vec<Problem>> {
         &self.problems
+    }
+
+    /// The problems in source files, by path from the project root.
+    pub fn source_problems(&self) -> &BTreeMap<String, Vec<Problem>> {
+        &self.sources
     }
 
     /// The same report, naming the bundle `output`: for a caller that
@@ -74,7 +98,11 @@ impl RegenerationBlocked {
     }
 
     fn count(&self) -> usize {
-        self.problems.values().map(Vec::len).sum()
+        self.problems
+            .values()
+            .chain(self.sources.values())
+            .map(Vec::len)
+            .sum()
     }
 }
 
@@ -95,6 +123,12 @@ impl fmt::Display for RegenerationBlocked {
         )?;
         for (file, problems) in &self.problems {
             write!(f, "\n\n{output}/{file}")?;
+            for problem in problems {
+                write_problem(f, problem)?;
+            }
+        }
+        for (file, problems) in &self.sources {
+            write!(f, "\n\n{file}")?;
             for problem in problems {
                 write_problem(f, problem)?;
             }
@@ -177,6 +211,46 @@ fn write_problem(f: &mut fmt::Formatter<'_>, problem: &Problem) -> fmt::Result {
              \n  Why: file systems that ignore case see one file, so the bundle couldn't keep both.\
              \n  Fix: move or rename the file, then run `okf-rs generate` again."
         ),
+        Problem::IncompleteScan { reason, prune } => {
+            write!(f, "\n  {reason}.")?;
+            if *prune {
+                write!(
+                    f,
+                    "\n  Why: --prune deletes the files of concepts that disappeared, and that needs a\
+                     \n  complete scan."
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\n  Why: the upgrade retires concepts that disappeared, and that needs a complete scan."
+                )?;
+            }
+            write!(
+                f,
+                "\n  Fix: fix the file, or exclude it from the scan (for example in .gitignore)."
+            )
+        }
+        Problem::NoLongerScanned {
+            source,
+            dita: false,
+        } => write!(
+            f,
+            "\n  This concept comes from {source}, which still exists but is no\
+             \n  longer scanned (excluded, for example by .gitignore).\
+             \n  Why: okf-rs can't tell whether the exclusion is temporary, and the file can't\
+             \n  stay in the OKF 0.2 format.\
+             \n  Fix: scan that source file again for the upgrade, or run\
+             \n  `okf-rs generate --prune` to delete this concept file."
+        ),
+        Problem::NoLongerScanned { source, dita: true } => write!(
+            f,
+            "\n  This concept comes from the DITA topic {source}, and this run imported no\
+             \n  DITA corpus.\
+             \n  Why: okf-rs can't tell whether the topic is gone, and the file can't stay in the\
+             \n  OKF 0.2 format.\
+             \n  Fix: import the corpus again with `--dita`, or run `okf-rs generate --prune` to\
+             \n  delete this concept file."
+        ),
     }
 }
 
@@ -217,5 +291,33 @@ mod tests {
         assert!(report.contains(
             "knowledge/functions/src/config/foo.md\n  frontmatter: not valid YAML (line 4: duplicate key `status`)."
         ));
+    }
+
+    #[test]
+    fn source_files_come_after_the_bundle_files_without_its_path() {
+        let mut blocked = RegenerationBlocked::new("knowledge".to_string());
+        blocked.add_source(
+            "src/parser/broken.rs",
+            Problem::IncompleteScan {
+                reason: "has a syntax error at line 3".to_string(),
+                prune: false,
+            },
+        );
+        blocked.add(
+            "functions/src/legacy/old_helper.md",
+            Problem::NoLongerScanned {
+                source: "src/legacy/helpers.rs".to_string(),
+                dita: false,
+            },
+        );
+        let report = blocked.to_string();
+        assert!(report.contains("Fix the 2 problems below"), "{report}");
+        let concept = report
+            .find("knowledge/functions/src/legacy/old_helper.md\n  This concept comes from src/legacy/helpers.rs, which still exists but is no\n")
+            .unwrap();
+        let source = report
+            .find("\n\nsrc/parser/broken.rs\n  has a syntax error at line 3.\n  Why: the upgrade retires concepts that disappeared, and that needs a complete scan.\n")
+            .unwrap();
+        assert!(concept < source, "{report}");
     }
 }

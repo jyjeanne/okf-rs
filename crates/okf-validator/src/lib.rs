@@ -756,7 +756,8 @@ fn check_links_and_collect(
     graph
 }
 
-/// Every concept should be reachable from the root `index.md` by links.
+/// Every concept should be reachable from the root `index.md` by links,
+/// except a tombstone okf-rs kept for a concept gone from the source.
 fn check_reachability(
     files: &[ScannedFile],
     links: &HashMap<String, Vec<String>>,
@@ -776,6 +777,10 @@ fn check_reachability(
 
     for file in files {
         if file.kind != FileKind::Concept || visited.contains(file.relative.as_str()) {
+            continue;
+        }
+        // A tombstone is kept for its history, not for reading (D6).
+        if file.frontmatter.as_ref().is_some_and(bundle::is_tombstone) {
             continue;
         }
         report.push(
@@ -855,6 +860,26 @@ mod tests {
         let orphan = find(&report, "orphaned");
         assert_eq!(orphan.severity, Severity::Warning);
         assert_eq!(orphan.kind, IssueKind::Orphan);
+    }
+
+    /// D6: a tombstone isn't linked from any index, and isn't an orphan.
+    #[test]
+    fn a_tombstone_is_not_an_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "index.md", "- [run](functions/run.md)\n");
+        write(
+            dir.path(),
+            "functions/run.md",
+            "---\ntype: Rust Function\ntitle: run\nx-okf-rs-source: src/main.rs#L1\n---\n",
+        );
+        write(
+            dir.path(),
+            "functions/start.md",
+            "---\ntype: Rust Function\ntitle: start\nstatus: deprecated\nsuperseded_by: /functions/run.md\nx-okf-rs-retired: renamed\ngenerated:\n  by: okf-rs/0.9.0\n---\n\n# Deprecated\n\n`start` moved to [run](run.md).\n",
+        );
+
+        let report = validate_bundle(dir.path()).unwrap();
+        assert!(report.issues.is_empty(), "{:#?}", report.issues);
     }
 
     /// D7: the same findings in a file okf-rs didn't write are warnings, and
