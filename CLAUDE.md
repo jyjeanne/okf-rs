@@ -16,7 +16,7 @@ Rust 2021 workspace on the stable toolchain (there is no `rust-toolchain` file).
 - Release binary: `cargo build --release` → `target/release/okf-rs`
 - Test all: `cargo test --workspace --locked` (CI runs it on Linux, macOS, and Windows)
 - Single test: `cargo test -p <crate> <name_filter>`, e.g. `cargo test -p okf-graph cycle`
-- Integration tests (CLI end-to-end): `cargo test -p okf-cli --test e2e`. These run the built `okf-rs` binary against fixtures in `tests/fixtures/`. The `--lsp` cases are skipped without a message when no working `rust-analyzer` is on `PATH`, so install it (`rustup component add rust-analyzer`) to exercise them.
+- Integration tests (CLI end-to-end): `cargo test -p okf-cli --test e2e`. These run the built `okf-rs` binary against fixtures in `tests/fixtures/`. The `--lsp` cases (here and in `okf-lsp` and `okf-analyzer`) are skipped without a message when no working `rust-analyzer` is on `PATH`, so install it (`rustup component add rust-analyzer rust-src`) to exercise them. CI installs both on every OS and fails if `rust-analyzer` doesn't run.
 - Lint + format (required before a PR; clippy runs only on the Linux CI job): `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`
 - Security: `cargo audit` (CI job; ignores are listed in `.cargo/audit.toml` with reasons)
 
