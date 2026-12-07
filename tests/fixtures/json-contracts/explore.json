@@ -1,0 +1,54 @@
+{
+  "schema": "okf-explore/2",
+  "id": "functions/auth/verify_token",
+  "title": "verify_token",
+  "type": "Rust Function",
+  "location": {
+    "file": "src/auth.rs",
+    "start_line": 4,
+    "end_line": 12
+  },
+  "signature": "pub fn verify_token(token: &str) -> Result<Claims, AuthError>",
+  "description": "Checks a bearer token and returns its claims.",
+  "callers_total": 0,
+  "callers": [],
+  "callees_total": 1,
+  "callees": [
+    {
+      "id": "functions/auth/decode_jwt",
+      "title": "decode_jwt",
+      "type": "Rust Function",
+      "location": {
+        "file": "src/auth.rs",
+        "start_line": 14,
+        "end_line": 20
+      }
+    }
+  ],
+  "blast_radius_total": 0,
+  "public_api": true,
+  "in_cycle": false,
+  "trust_tier": "human-reviewed",
+  "generated_at": "2026-03-01T00:00:00Z",
+  "verified": [
+    {
+      "by": "human:ana",
+      "at": "2026-02-01T09:00:00Z",
+      "current": false
+    },
+    {
+      "by": "process:nightly-check",
+      "at": "2026-03-02T02:00:00Z",
+      "current": true
+    },
+    {
+      "by": "human:bo",
+      "at": "2026-03-05T00:00:00Z",
+      "current": true
+    }
+  ],
+  "status": "draft",
+  "superseded_by": null,
+  "stale_after": "2026-06-01T00:00:00Z",
+  "stale": true
+}

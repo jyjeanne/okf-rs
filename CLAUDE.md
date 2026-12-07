@@ -22,7 +22,7 @@ Rust 2021 workspace on the stable toolchain (there is no `rust-toolchain` file).
 
 `knowledge/` and `.okf-cache.json` are generated and gitignored. Run `cargo run -p okf-cli -- generate` (or `okf-rs generate`) before using `search`, `graph`, or `validate`, and again after source changes.
 
-Releases are cut by running the manual `prepare-release.yml` workflow, which bumps the workspace version and pushes a `vX.Y.Z` tag. The tag triggers `release.yml`.
+Releases are cut by running the manual `prepare-release.yml` workflow, which bumps the workspace version and pushes a `vX.Y.Z` tag. The tag triggers `release.yml`, which puts `docs/release-notes/<version>.md`, when there is one, before the notes GitHub generates.
 
 ## Architecture
 
@@ -33,7 +33,7 @@ Releases are cut by running the manual `prepare-release.yml` workflow, which bum
 3. **Analysis**: `okf-analyzer` resolves call candidates project-wide into `Calls`/`CalledBy` edges. Rust receiver typing is in `receiver.rs`, and `--lsp` disambiguation goes through `okf-lsp` (`lsp.rs`). It also keeps the content-hash cache (`cache.rs`) behind `.okf-cache.json`.
 4. **Graph**: `okf-graph` holds the call graph and answers cycle, path, reachability, and API-surface queries. `okf-arch` adds layers, domains, patterns, and features on top of the package dependency graph.
 5. **Output**: `okf-generator` writes the bundle to `knowledge/` and the agent entry files. `okf-docs` renders HTML, Markdown, PDF, GraphML, and Obsidian output. Both share traversal helpers from `okf-render`. `okf-validator` checks conformance, and `okf-dita` exports to DITA or imports a DITA corpus.
-6. **Read side**: `okf-query` is the one query layer that both `okf-cli` and `okf-mcp` call, built on `okf-search` and `okf-graph`. Add new queries there, not in one front end, so the CLI and MCP results stay identical. `okf-enrich` adds optional LLM descriptions and embedding search through any OpenAI-compatible endpoint. `okf-watch` reruns generation on file changes.
+6. **Read side**: `okf-query` is the one query layer that both `okf-cli` and `okf-mcp` call, built on `okf-search` and `okf-graph`. Add new queries there, not in one front end, so the CLI and MCP results stay identical. Its JSON documents (`okf-explore/2`, `okf-plan-change/1`, ...) are contracts pinned by golden files in `tests/fixtures/json-contracts/` and `tests/fixtures/plan-change/`: a change to their shape needs a new schema version (`docs/OKF_Agent_Integration_Spec_EN_v1.md`, §4.4). Trust tiers and staleness come from `okf_parser::lifecycle`. `okf-enrich` adds optional LLM descriptions and embedding search through any OpenAI-compatible endpoint. `okf-watch` reruns generation on file changes.
 7. **Entry points**: `okf-cli` (binary `okf-rs`, all in `src/main.rs`) wires these together. `okf-mcp` serves the same queries over stdio.
 
 The bundle on disk is the contract between the write side (`generate`) and the read side (`search`, `graph`, `validate`, `mcp`). Changes to one side should be checked against the other, and the e2e tests in `crates/okf-cli/tests/e2e.rs` and `crates/okf-cli/tests/upgrade.rs` cover that path. Bundles are OKF 0.3 only. Every reader calls `okf_parser::version::require_v03` (or `require_not_legacy` in `validate`), and okf-rs's own keys are named in `okf_parser::keys` (`x-okf-rs-*`). Never read the okf-rs 0.8 names (`resource`, `relationships`, `visibility`, `generator_name`) outside the generator's upgrade path.

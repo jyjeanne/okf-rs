@@ -272,6 +272,36 @@ Skills and agent prompts refer to MCP operations by their MCP form:
 
 Skills describe the operation by its name and parameters, and show the MCP form once. The CLI form (`okf-rs graph …`) is used only in the agent's permitted bash commands, not in skill bodies. This removes the `okf graph relation=module` / `okf-rs graph modules` mixing from v1.
 
+### 4.4 Versioned JSON documents
+
+`search_ranked`, `explore` and `graph` (relations `callers`, `callees` and `file`) take `format: "json"` and answer with a JSON document. Its first key, `schema`, names the shape and its version, so a client refuses a shape it doesn't know instead of misreading it. Documents are pretty-printed with two-space indentation, keys in the order below. A change that removes, renames or retypes a key, or changes what a value means, needs a new version. The golden files in `tests/fixtures/json-contracts/` pin the current shapes byte for byte.
+
+| Schema | Returned by | Keys |
+|---|---|---|
+| `okf-search-ranked/2` | `search_ranked` | `schema`, `query`, `hits[]`: `id`, `title`, `type`, `score`, `trust_tier`, `status`, `stale` |
+| `okf-explore/2` | `explore` | `schema`, `id`, `title`, `type`, `location`, `signature`, `description`, `callers_total`, `callers[]`, `callees_total`, `callees[]`, `blast_radius_total`, `public_api`, `in_cycle`, `trust_tier`, `generated_at`, `verified[]`, `status`, `superseded_by`, `stale_after`, `stale` |
+| `okf-concepts/1` | `graph` `callers`, `callees`, `file` | `schema`, `relation`, `subject`, `concepts[]`: `id`, `title`, `type`, `location` |
+| `okf-plan-change/1` | `graph` `plan-change` | §4.1.3 |
+
+`location` is `{file, start_line, end_line}`, or `null` for a concept without a source file. `callers[]` and `callees[]` hold the same entries as `concepts[]`.
+
+**Trust and lifecycle fields (version 2, 2026-12-07).** okf-rs 0.9 reads OKF v0.3 bundles, whose concepts can carry trust and lifecycle keys (OKF v0.3 §5.2 to §5.5). Version 2 of `okf-search-ranked` and `okf-explore` adds them after the version 1 keys, which are unchanged:
+
+- `trust_tier`: `unverified`, `machine-confirmed` or `human-reviewed` (§5.3), computed from the `verified` events at or after `generated.at`.
+- `status`: the `status` value, `stable` when absent, any other value as written (§5.4).
+- `stale`: `true` when the current time is at or after `stale_after`, or when `stale_after` can't be read (§5.5). It is computed when the document is made, so it is the only value that can change without a change to the bundle.
+- `explore` only:
+  - `generated_at`: `generated.at`, or `null`.
+  - `verified[]`: every event that has `by` and `at`, in file order, as `{by, at, current}`. `current` says whether the event counts for the tier.
+  - `superseded_by`: the path as written (OKF §6.2), or `null`. It isn't resolved to a concept id.
+  - `stale_after`: the value, or `null`.
+
+Timestamps are RFC 3339 in UTC, such as `2026-03-05T00:00:00Z`; a date-only value shows its midnight. A value that can't be read is given as written. Tombstones, the files okf-rs keeps for concepts gone from the source (`x-okf-rs-retired`), never appear. Results aren't filtered or reordered by trust or status.
+
+`okf-concepts/1` and `okf-plan-change/1` don't change: their lists stay short, and an agent calls `explore` for one concept's trust. okf-rs 0.9 returns version 2 only; a client written for version 1 that ignores unknown keys reads it correctly, apart from the `schema` value.
+
+The text form of `explore` ends with the same information: a `Trust:` line with the tier and the verification that gives it, a `Status:` line when the status isn't `stable` (with `superseded_by`), and a `Stale:` line when the concept is due for review.
+
 ---
 
 # 5. L2 — OKF Agent Skills Pack
@@ -682,6 +712,7 @@ Defaults chosen in v1.1. Each can be changed; the reason to revisit is listed.
 - Macro calls and call forms (2026-11-17, before P2.3): fixes limit (2). The Rust extractor re-parses the arguments of `name!(..)`/`name![..]` invocations (nested ones too) from a byte-for-byte rewrite of the file, so locations and call sites stay exact; brace-delimited macros are still not read. While checking the result, a second, older defect showed up: a method call (`x.clone()`) could resolve to a free function of the same name and a plain call to a method, so every `.clone()` in Jujutsu was a "caller" of a test helper `clone`. The analyzer now filters candidates by call form first. Edges, before → after: okf-rs 1,598 → 1,889 (+316, −25: all 25 were `vec.push(..)` calls drawn to the free function `plan_change::push`); Jujutsu 27,378 → 29,177 (+3,331, −1,532); Helix 7,216 → 8,035 (+921, −102). Most added edges have a test as caller (238, 2,737, 354). Checked by hand: 10 of 10 sampled removed edges were false; 24 of 26 sampled added edges are correct — the two misses are std methods (`Option::is_none`, iterator `filter`) matched by name to the only project method with that name, the existing name-only fallback for receivers whose type can't be traced.
 - Held-out structural benchmark (2026-11-17): pre-registered on Helix, failed (tokens 1.59×, accuracy tied); §10 cost claim narrowed. Findings recorded in `docs/benchmarks/agent-integration-p1-heldout.md`, including a spec/implementation mismatch: the analyzer never records self-calls, so §4.1.4's self-recursion case never occurs in a real bundle.
 - P1 re-scope (2026-11-17, D-9): §8 adds UC-1S (structural questions) and records the UC-1 result; §9.1 P1 exit criterion replaced; §9.2 adds characters read per tool and structural accuracy; §9.3 adds structural task rules (independent ground truth, pre-registration); §10 cost claim corrected; the shipped skill is pack 1.3 (structural questions), while §5.3 keeps the 1.2 example.
+- Trust and lifecycle (2026-12-07, okf-rs 0.9, OKF v0.3): §4.4 added. It lists the versioned JSON documents and their keys. `okf-search-ranked/2` and `okf-explore/2` add the concept's trust tier, `status` and staleness, and `explore` also its `verified` events, `generated_at`, `superseded_by` and `stale_after`. Text `explore` gains the matching lines. Golden files pin the documents. The "Stale-file pruning" entry above no longer applies: since 0.9, a concept that disappears becomes a deprecated tombstone, which read commands skip, and `generate --prune` deletes the files.
 
 ---
 

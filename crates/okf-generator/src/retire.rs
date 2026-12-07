@@ -253,7 +253,11 @@ pub(crate) fn decide<'e>(
             result.kept.push(entry);
             continue;
         }
-        let source_key = if legacy { "resource" } else { keys::SOURCE };
+        let source_key = if legacy {
+            keys::legacy::SOURCE
+        } else {
+            keys::SOURCE
+        };
         let source = mapping
             .as_ref()
             .and_then(|m| values::string(m.get(source_key)))

@@ -1,0 +1,3 @@
+# Keeps this bundle out of okf-rs's own scan of this repository
+# (`okf-rs generate` honors `.ignore` files).
+*

@@ -19,7 +19,7 @@ The project follows four principles:
 
 ## About the Open Knowledge Format (OKF)
 
-The Open Knowledge Format is an open, vendor-neutral specification for representing metadata, context, and curated knowledge in a way that is equally readable by humans and parseable by AI agents. It formalizes the "knowledge as a living wiki" pattern: a shared library of files that both people and LLMs can read, cross-reference, and keep up to date over time. "okf-rs" targets [OKF v0.2](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md), declared per bundle via `okf_version: "0.2"` in the bundle root's `index.md` frontmatter.
+The Open Knowledge Format is an open, vendor-neutral specification for representing metadata, context, and curated knowledge in a way that is equally readable by humans and parseable by AI agents. It formalizes the "knowledge as a living wiki" pattern: a shared library of files that both people and LLMs can read, cross-reference, and keep up to date over time. "okf-rs" targets [OKF v0.3](okf-spec/SPEC-v0.3.md), declared per bundle via `okf_version: "0.3"` in the bundle root's `index.md` frontmatter.
 
 Key characteristics of the OKF standard that "okf-rs" targets:
 
@@ -30,13 +30,13 @@ Key characteristics of the OKF standard that "okf-rs" targets:
 - **Just files, just markdown** — A bundle is readable in any editor, renders natively on GitHub, is indexable by any search tool, and ships as a plain tarball or git repository — no proprietary runtime, database, or SDK is required to read or write it.
 - **Producer/consumer independence** — The format is the contract, not the tooling. A human-authored bundle can be consumed by an AI agent, a metadata pipeline can feed a visualizer, and one LLM can synthesize knowledge that another LLM later queries — each side is free to swap implementations.
 - **Format, not platform** — OKF is not tied to any cloud provider, database, model vendor, or agent framework, which is what "okf-rs" means by "Open" in its own design principles.
-- **Trust, provenance, and lifecycle (v0.2)** — The optional `generated`, `verified`, `sources`, `status`, and `stale_after` frontmatter families make "who produced this," "who confirmed it," and "is it still current" answerable without leaving the frontmatter. `okf-rs` fills in `generated.by` (the `okf-rs/<version>` actor, per the spec's actor convention) on every concept it emits; the rest are optional and, per the spec's conformance rules, a concept missing any of them is still fully valid.
+- **Trust, provenance, and lifecycle** — The optional `generated`, `verified`, `sources`, `status`, `superseded_by` and `stale_after` frontmatter families make "who produced this," "who confirmed it," and "is it still current" answerable without leaving the frontmatter. `okf-rs` fills in `generated` (the `okf-rs/<version>` actor, per the spec's actor convention, and the time of the last meaningful change) on every concept it emits, and keeps the rest, which people and other tools manage. A concept missing any of them is still fully valid. See [Trust and Lifecycle](#trust-and-lifecycle) for what okf-rs reads from them.
 
 "okf-rs" applies this specification to source code: instead of documenting datasets and tables, it extracts packages, modules, types, functions, and their relationships from a codebase and emits them as a conformant OKF bundle. The spec also defines an `Attested Computation` concept type for sanctioned, verifiably-executed computations (BigQuery/dbt/Python queries and the like) — outside what static code extraction produces, so `okf-rs` doesn't generate it, but `okf-rs validate` recognizes and checks one if a bundle is hand-edited to include it.
 
 ### Specification baseline
 
-okf-rs 0.8 implements OKF v0.2. [`docs/migration-okf-03.md`](migration-okf-03.md) plans the move to OKF v0.3, which becomes the only supported version in okf-rs 0.9. The v0.3 text that work implements is pinned below, and an unmodified copy is kept in [`docs/okf-spec/SPEC-v0.3.md`](okf-spec/SPEC-v0.3.md):
+okf-rs 0.9 implements OKF v0.3, and only v0.3 ([`decisions.md`](decisions.md), D11). It has no v0.2 reader, no v0.2 path resolution and no fallback to the okf-rs 0.8 key names. Every command refuses a bundle from okf-rs 0.8 or earlier (OKF 0.2) and says to run `okf-rs generate`, which rewrites it as OKF 0.3 and keeps what people added (see [Regenerating](#regenerating-an-existing-bundle) and the README's upgrade section). That upgrade is why 0.9 still recognizes the 0.8 key names in files okf-rs 0.8 wrote; okf-rs 0.10 drops them, so users upgrade through 0.9. [`docs/migration-okf-03.md`](migration-okf-03.md) records how the move was made. The v0.3 text okf-rs implements is pinned below, and an unmodified copy is kept in [`docs/okf-spec/SPEC-v0.3.md`](okf-spec/SPEC-v0.3.md):
 
 ```yaml
 okf_specification:
@@ -265,6 +265,26 @@ The upgrade from okf-rs 0.8 can't leave a file in the OKF 0.2 format, so it stop
 Tombstones aren't concepts of the code model: `read_bundle` leaves them out, and so do `search`, `graph`, `explore`, `docs`, MCP and the per-kind indexes. The validator doesn't report them as orphans.
 
 
+#### Data safety
+
+These guarantees hold for `generate`, `generate --enrich`, `watch` and the upgrade from okf-rs 0.8 ([`migration-okf-03.md`](migration-okf-03.md), §4.1):
+
+- Keys people own keep their values, bytes and comments, or the run stops and says why.
+- Unknown keys are never removed. The only keys okf-rs removes are its own 0.8 keys, only in files okf-rs 0.8 wrote, and their content is regenerated under the new names.
+- Every problem is reported in one run, before anything is written.
+- A failed or interrupted run leaves the previous bundle byte-identical, or the next run restores it.
+- Files okf-rs didn't write are never changed or deleted.
+- No concept file disappears except through `--prune`, which lists what it deletes.
+- Nothing is retired after a partial scan, an extraction error or a failed run.
+- A body edited by hand is never overwritten unless the user passes `--discard-body-edits`, and okf-rs lists each body it overwrites.
+
+What isn't protected, by design:
+
+- The bodies of files from okf-rs 0.8, on the upgrade run. They have no body hash, so okf-rs can't tell that someone edited them.
+- The keys okf-rs owns, which it rewrites on every run: `type`, `title`, `tags`, `generated.by`, `generated.at` and `x-okf-rs-*`. Hand edits there, and the comments attached to them, are replaced.
+- Tombstones that `--prune` deletes, with their `verified` history, because the user asked for it.
+- Trust tiers. After the upgrade, a verification older than the concept's `generated.at` is kept but no longer counts (§5.3). That is v0.3's rule, not lost data.
+
 `generate --check-fresh` regenerates over a copy of the bundle with the same merge and the same retirement rules, so a hand-written description or `verified` event isn't drift, and reports an OKF 0.2 bundle as stale. `generate --check-determinism` uses one clock for all its runs.
 
 ---
@@ -364,6 +384,24 @@ Provide semantic search by:
 - Tag
 
 Phase 1/2 search is exact/substring matching over these fields. Phase 3 adds a ranked, relevance-scored full-text index (via [Tantivy](https://github.com/quickwit-oss/tantivy), an embedded pure-Rust library — no new external runtime dependency) over concept names, signatures, descriptions, and body text, so a query can match on wording rather than only an exact identifier.
+
+---
+
+### Trust and Lifecycle
+
+okf-rs reads the trust and lifecycle keys of every concept (§5.2 to §5.5) through one model, `okf_parser::lifecycle`. It writes only `generated`, and `status` and `superseded_by` on its tombstones; people and other tools manage the rest.
+
+- **Trust tier** (§5.3). A `verified` event is current when its `at` is at or after `generated.at`. A bare mapping counts as a list of one, and an event without both `by` and a valid `at` never counts. No current event is `unverified`; current events from non-`human:` actors only are `machine-confirmed`; a current event from a `human:<id>` actor is `human-reviewed`. When `generated` is absent, every valid event is current, as §5.3 says. When `generated` has no `at`, okf-rs reads it the same way, which §5.3 doesn't cover. When `generated.at` can't be read, no event is current. A date-only value is the start of that day in UTC. Tiers are advisory.
+- **Status** (§5.4). An absent `status` is `stable`. Any other value is shown as written. Tombstones, the `deprecated` files okf-rs keeps for concepts gone from the source, are left out of the code model, so every read command skips them. A concept a person marked `deprecated` stays in it.
+- **Staleness** (§5.5). A concept is stale when `now` is at or after its `stale_after`. A value that can't be read counts as stale and is shown as written.
+
+Where they show:
+
+- `okf-rs coverage` (and the MCP `coverage` tool) counts the concepts in each trust tier and the stale ones.
+- `explore` adds a `Trust:` line with the tier and the verification that gives it, a `Status:` line when the status isn't `stable` (with `superseded_by`), and a `Stale:` line when the concept is due for review.
+- The JSON documents `okf-explore/2` and `okf-search-ranked/2` carry the same fields. Their contract is in [`OKF_Agent_Integration_Spec_EN_v1.md`](OKF_Agent_Integration_Spec_EN_v1.md), §4.4.
+
+Search and graph results don't filter or reorder by trust or status yet, and don't follow `superseded_by`. That is part of Milestone B of the migration plan.
 
 ---
 

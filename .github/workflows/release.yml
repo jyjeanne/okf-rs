@@ -139,7 +139,27 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name || github.ref_name }}
     steps:
+      # Hand-written notes for the release, when the tag has them in
+      # docs/release-notes/<version>.md: they come first, before the notes
+      # GitHub generates from the pull requests. Checked out before the
+      # download, which it would otherwise clean away.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: docs/release-notes
+
+      - name: Find the release notes
+        id: notes
+        shell: bash
+        run: |
+          file="docs/release-notes/${TAG#v}.md"
+          if [ -f "$file" ]; then
+            echo "body_path=$file" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -148,6 +168,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name || github.ref_name }}
+          tag_name: ${{ env.TAG }}
           files: dist/*
+          body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: true

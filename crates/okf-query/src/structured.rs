@@ -7,18 +7,24 @@
 //!
 //! The text forms stay the default everywhere; these are opt-in (the MCP
 //! server's `"format": "json"` argument).
+//!
+//! Version 2 of `okf-search-ranked` and `okf-explore` adds the concept's
+//! trust and lifecycle keys (OKF v0.3 §5.2 to §5.5), after the keys of
+//! version 1 (`docs/OKF_Agent_Integration_Spec_EN_v1.md`, §4.4).
 
+use crate::trust::{is_current, timestamp_text};
 use crate::{production_first, require_bundle, require_concept};
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use okf_parser::Concept;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 
 /// Schema name of [`search_ranked_json`]'s document.
-pub const SEARCH_RANKED_SCHEMA: &str = "okf-search-ranked/1";
+pub const SEARCH_RANKED_SCHEMA: &str = "okf-search-ranked/2";
 /// Schema name of [`explore_json_from_concepts`]'s document.
-pub const EXPLORE_SCHEMA: &str = "okf-explore/1";
+pub const EXPLORE_SCHEMA: &str = "okf-explore/2";
 /// Schema name of the concept lists: callers, callees, and a file's concepts.
 pub const CONCEPTS_SCHEMA: &str = "okf-concepts/1";
 
@@ -81,6 +87,15 @@ pub struct RankedHit {
     pub concept_type: String,
     /// BM25 relevance; higher is better, comparable only within one query.
     pub score: f32,
+    /// The trust tier (OKF v0.3 §5.3): `unverified`, `machine-confirmed`
+    /// or `human-reviewed`.
+    pub trust_tier: &'static str,
+    /// The `status` (§5.4): `stable` when absent, any other value as
+    /// written.
+    pub status: String,
+    /// Whether the concept is due for review (§5.5): its `stale_after`
+    /// has passed, or can't be read.
+    pub stale: bool,
 }
 
 #[derive(Serialize)]
@@ -91,8 +106,8 @@ struct SearchRankedDocument<'a> {
 }
 
 /// [`crate::search_ranked`] as JSON: `{"schema", "query", "hits": [{"id",
-/// "title", "type", "score"}]}`, best first, at most 25 hits. No hits is an
-/// empty list, not an error.
+/// "title", "type", "score", "trust_tier", "status", "stale"}]}`, best
+/// first, at most 25 hits. No hits is an empty list, not an error.
 pub fn search_ranked_json(bundle: &Path, query: &str) -> Result<String> {
     require_bundle(bundle)?;
     let concepts = crate::load_concepts(bundle)?;
@@ -109,20 +124,36 @@ pub fn search_ranked_json_from_index(
     concepts: &[Concept],
     query: &str,
 ) -> Result<String> {
-    let names: HashMap<&str, &str> = concepts
-        .iter()
-        .map(|c| (c.id.as_str(), c.name.as_str()))
-        .collect();
+    search_ranked_json_at(index, concepts, query, Utc::now())
+}
+
+/// [`search_ranked_json_from_index`], with `now` deciding which hits are
+/// stale (§5.5).
+fn search_ranked_json_at(
+    index: &okf_search::FullTextIndex,
+    concepts: &[Concept],
+    query: &str,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let by_id: HashMap<&str, &Concept> = concepts.iter().map(|c| (c.id.as_str(), c)).collect();
     let hits = index
         .search(query, 25)?
         .into_iter()
-        .map(|hit| RankedHit {
-            title: names
-                .get(hit.id.as_str())
-                .map_or(hit.title, |name| name.to_string()),
-            id: hit.id,
-            concept_type: hit.concept_type,
-            score: hit.score,
+        .map(|hit| {
+            let concept = by_id.get(hit.id.as_str()).copied();
+            let lifecycle = concept.map(|c| &c.lifecycle);
+            RankedHit {
+                title: concept.map_or(hit.title, |c| c.name.clone()),
+                id: hit.id,
+                concept_type: hit.concept_type,
+                score: hit.score,
+                trust_tier: lifecycle.map_or("unverified", |l| l.trust_tier().as_str()),
+                status: lifecycle.map_or_else(
+                    || "stable".to_string(),
+                    |l| l.effective_status().as_str().to_string(),
+                ),
+                stale: lifecycle.is_some_and(|l| l.is_stale(now)),
+            }
         })
         .collect();
     to_json(&SearchRankedDocument {
@@ -146,13 +177,38 @@ struct ExploreDocument {
     blast_radius_total: usize,
     public_api: bool,
     in_cycle: bool,
+    trust_tier: &'static str,
+    generated_at: Option<String>,
+    verified: Vec<VerificationEvent>,
+    status: String,
+    superseded_by: Option<String>,
+    stale_after: Option<String>,
+    stale: bool,
+}
+
+/// One `verified` event (§5.2) in [`explore_json_from_concepts`]'s
+/// document.
+#[derive(Serialize)]
+struct VerificationEvent {
+    by: String,
+    /// RFC 3339 in UTC, or as written when it can't be read.
+    at: String,
+    /// Whether it counts for the trust tier (§5.3).
+    current: bool,
 }
 
 /// [`crate::explore_from_concepts`] as JSON. `query` resolves the same way:
 /// an exact concept id wins, otherwise the top ranked-search hit. Callers
 /// and callees are capped at 20 each (production code first), with exact
-/// totals beside them.
+/// totals beside them. The concept's trust and lifecycle keys follow
+/// (§5.2 to §5.5): every `verified` event, with whether it counts.
 pub fn explore_json_from_concepts(concepts: &[Concept], query: &str) -> Result<String> {
+    explore_json_at(concepts, query, Utc::now())
+}
+
+/// [`explore_json_from_concepts`], with `now` deciding whether the concept
+/// is stale (§5.5).
+fn explore_json_at(concepts: &[Concept], query: &str, now: DateTime<Utc>) -> Result<String> {
     let graph = okf_graph::Graph::build(concepts);
     let concept = match graph.get(query) {
         Some(concept) => concept,
@@ -172,6 +228,7 @@ pub fn explore_json_from_concepts(concepts: &[Concept], query: &str) -> Result<S
             .map(|c| ConceptRef::of(c))
             .collect()
     };
+    let lifecycle = &concept.lifecycle;
     to_json(&ExploreDocument {
         schema: EXPLORE_SCHEMA,
         concept: ConceptRef::of(concept),
@@ -184,6 +241,25 @@ pub fn explore_json_from_concepts(concepts: &[Concept], query: &str) -> Result<S
         blast_radius_total,
         public_api: okf_graph::is_public_api(concept),
         in_cycle,
+        trust_tier: lifecycle.trust_tier().as_str(),
+        generated_at: lifecycle
+            .generated
+            .as_ref()
+            .and_then(|generated| generated.at.as_ref())
+            .map(timestamp_text),
+        verified: lifecycle
+            .verified
+            .iter()
+            .map(|event| VerificationEvent {
+                by: event.by.clone(),
+                at: timestamp_text(&event.at),
+                current: is_current(lifecycle, event),
+            })
+            .collect(),
+        status: lifecycle.effective_status().as_str().to_string(),
+        superseded_by: lifecycle.superseded_by.clone(),
+        stale_after: lifecycle.stale_after.as_ref().map(timestamp_text),
+        stale: lifecycle.is_stale(now),
     })
 }
 
@@ -349,6 +425,44 @@ mod tests {
         assert_eq!(doc["callers"][0]["id"], "functions/auth/verify_token");
         assert_eq!(doc["callers"][0]["location"]["start_line"], 1);
         assert_eq!(doc["callees_total"], 0);
+    }
+
+    /// The JSON documents are contracts
+    /// (`docs/OKF_Agent_Integration_Spec_EN_v1.md`, §4.4): byte for byte
+    /// the golden files in `tests/fixtures/json-contracts/`. After a
+    /// deliberate change, rewrite them with `OKF_RS_UPDATE_GOLDEN=1`, bump
+    /// the schema version, and review the diff.
+    #[test]
+    fn json_documents_match_the_golden_files() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/json-contracts");
+        let concepts = crate::load_concepts(&fixtures.join("bundle")).unwrap();
+        let now = "2026-12-01T00:00:00Z".parse().unwrap();
+        let index = okf_search::FullTextIndex::build_from_concepts(&concepts).unwrap();
+        let documents = [
+            (
+                "explore.json",
+                explore_json_at(&concepts, "functions/auth/verify_token", now),
+            ),
+            (
+                "explore-deprecated.json",
+                explore_json_at(&concepts, "functions/auth/check_token", now),
+            ),
+            (
+                "search-ranked.json",
+                search_ranked_json_at(&index, &concepts, "token", now),
+            ),
+        ];
+        for (name, document) in documents {
+            let actual = format!("{}\n", document.unwrap());
+            let path = fixtures.join(name);
+            if std::env::var_os("OKF_RS_UPDATE_GOLDEN").is_some() {
+                fs::write(&path, &actual).unwrap();
+                continue;
+            }
+            let golden = fs::read_to_string(&path).unwrap();
+            assert_eq!(actual, golden, "{name} differs from its golden file");
+        }
     }
 
     #[test]

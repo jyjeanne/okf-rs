@@ -29,3 +29,29 @@ time "$BIN" generate --check-determinism .
 ```
 
 For 0.9, add a warm run (an existing bundle at `--output`). That's the case where D4's merge and D12's staging copy cost the most.
+
+## okf-rs 0.9 against 0.8.0
+
+Recorded on 2026-12-07 on the same machine, for the release check of the migration plan (§6.7). Both binaries were built from source with rustc 1.99.1 (`cargo build --release -p okf-cli --locked`): 0.8.0 from `10e0238`, and 0.9.0-dev from branch `okf-03/pr5-trust-and-release` on top of `e9b45b6`. Both ran on a checkout of `10e0238`, so they read the same 59 files and write the same 1,448 concepts. The two binaries ran alternately, five times each, and the table gives the median. This session's machine was slower than the day of the baseline above (0.8.0 cold: 5.01 s here, 4.42 s there), so compare within the table only.
+
+| Measure | 0.8.0 | 0.9 | Change |
+|---|---|---|---|
+| Cold `generate --no-cache` into a new output | 5.01 s | 5.45 s | +9% |
+| Warm `generate`, nothing changed | 5.05 s | 1.13 s | −78% |
+| Warm `generate` after a change to one file | 4.68 s | 6.58 s | +41% |
+| `watch`, from a change to one file to its `Regenerated` line (300 ms debounce included, 4 cycles) | 7.45 s | 6.92 s | −7% |
+| `validate` | 0.45 s | 0.49 s | |
+| `generate --check-determinism` (one run) | 12.2 s | 12.1 s | |
+| Bundle size (apparent) | 1,738,706 bytes | 2,087,163 bytes | +20% |
+
+Both bundles have 1,453 files. `validate` reports no issue on either, and `--check-determinism` passes for both.
+
+What explains the differences:
+
+- **Nothing changed**: 0.9 compares what it would write with the bundle and writes nothing, where 0.8.0 rewrote every file. Most `watch` wake-ups and CI reruns are this case.
+- **One file changed**: 0.9 reads every existing file to merge it (D4), writes a complete new bundle in a staging directory, checks it against the conformance rules, swaps it in and deletes the previous one (D12). 0.8.0 overwrote the files in place. Deleting a bundle copy takes 0.5 s on this machine and `validate --conformance` 0.3 s. The rest is reading the existing files and creating 1,453 new files rather than overwriting them. This is the cost of D12's guarantee that a failed or interrupted run leaves the bundle as it was (§7, "Staging costs time and disk").
+- **Cold**: no existing bundle to merge, but still the staging write, the conformance check and the per-file commit times for `generated.at` (D5).
+- **Size**: the fingerprint, body hash and `generated.at` of each concept, and the provenance of each relationship.
+- **Disk**: during a run that changes anything, the staging copy and the bundle both exist, so a run needs room for about twice the bundle.
+
+`watch` came out slightly faster with 0.9, even though one regeneration with a changed file is slower on the command line. The cause wasn't investigated. Its cycle times vary by about a second, so read the `watch` row as "no slower", not as a gain.

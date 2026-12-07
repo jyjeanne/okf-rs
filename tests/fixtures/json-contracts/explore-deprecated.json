@@ -1,0 +1,33 @@
+{
+  "schema": "okf-explore/2",
+  "id": "functions/auth/check_token",
+  "title": "check_token",
+  "type": "Rust Function",
+  "location": {
+    "file": "src/auth.rs",
+    "start_line": 22,
+    "end_line": 26
+  },
+  "signature": null,
+  "description": null,
+  "callers_total": 0,
+  "callers": [],
+  "callees_total": 0,
+  "callees": [],
+  "blast_radius_total": 0,
+  "public_api": true,
+  "in_cycle": false,
+  "trust_tier": "unverified",
+  "generated_at": "2026-03-01T00:00:00Z",
+  "verified": [
+    {
+      "by": "human:ana",
+      "at": "2026-01-15T09:00:00Z",
+      "current": false
+    }
+  ],
+  "status": "deprecated",
+  "superseded_by": "/functions/auth/verify_token.md",
+  "stale_after": "next quarter",
+  "stale": true
+}
