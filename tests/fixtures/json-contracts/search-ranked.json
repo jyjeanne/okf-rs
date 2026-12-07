@@ -1,0 +1,24 @@
+{
+  "schema": "okf-search-ranked/2",
+  "query": "token",
+  "hits": [
+    {
+      "id": "functions/auth/check_token",
+      "title": "check_token",
+      "type": "Rust Function",
+      "score": 2.0606227,
+      "trust_tier": "unverified",
+      "status": "deprecated",
+      "stale": true
+    },
+    {
+      "id": "functions/auth/verify_token",
+      "title": "verify_token",
+      "type": "Rust Function",
+      "score": 2.0541093,
+      "trust_tier": "human-reviewed",
+      "status": "draft",
+      "stale": true
+    }
+  ]
+}

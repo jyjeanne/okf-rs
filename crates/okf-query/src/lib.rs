@@ -81,6 +81,7 @@ pub use plan_change::{
 };
 
 mod structured;
+mod trust;
 pub use structured::{
     explore_json_from_concepts, file_concepts_from_concepts, file_concepts_json,
     file_concepts_text, neighbours_json_from_concepts, search_ranked_json,
@@ -293,6 +294,16 @@ pub fn explore(bundle: &Path, query: &str) -> Result<String> {
 /// memory instead of reading `bundle` fresh — see the crate-level
 /// `# Caching` note.
 pub fn explore_from_concepts(concepts: &[Concept], query: &str) -> Result<String> {
+    explore_at(concepts, query, chrono::Utc::now())
+}
+
+/// [`explore_from_concepts`], with `now` deciding whether the concept is
+/// stale (§5.5).
+fn explore_at(
+    concepts: &[Concept],
+    query: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
     let graph = okf_graph::Graph::build(concepts);
     // The common case -- an agent chaining `search`/a previous `explore`
     // call, which already has a concept id in hand -- never needs the
@@ -357,9 +368,11 @@ pub fn explore_from_concepts(concepts: &[Concept], query: &str) -> Result<String
         if is_public_api { "yes" } else { "no" }
     ));
     out.push_str(&format!(
-        "In a call cycle: {}",
+        "In a call cycle: {}\n",
         if in_cycle { "yes" } else { "no" }
     ));
+    out.push_str(&trust::explore_lines(&concept.lifecycle, now));
+    out.truncate(out.trim_end().len());
     Ok(out)
 }
 
@@ -497,6 +510,27 @@ pub struct CoverageReport {
     /// of structural containers/documentation has nothing this metric
     /// could report on.
     pub graph_participation: Option<GraphParticipation>,
+    /// How many concepts are in each trust tier (OKF v0.3 §5.3).
+    pub trust: TrustCounts,
+    /// How many concepts are stale (§5.5): their `stale_after` has
+    /// passed, or can't be read, which never counts as fresh.
+    pub stale: usize,
+    /// How many of the [`CoverageReport::stale`] concepts are stale
+    /// because their `stale_after` can't be read.
+    pub stale_after_malformed: usize,
+}
+
+/// Concepts per trust tier (OKF v0.3 §5.3), from the verifications that
+/// are current: at or after `generated.at`. See
+/// [`okf_parser::Lifecycle::trust_tier`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TrustCounts {
+    /// No current verification.
+    pub unverified: usize,
+    /// Current verifications from non-`human:` actors only.
+    pub machine_confirmed: usize,
+    /// At least one current verification from a `human:` actor.
+    pub human_reviewed: usize,
 }
 
 /// How much of a bundle's call-graph-eligible concepts (everything
@@ -524,9 +558,18 @@ impl fmt::Display for CoverageReport {
                 percent(connected, eligible)
             ),
         };
+        let TrustCounts {
+            unverified,
+            machine_confirmed,
+            human_reviewed,
+        } = self.trust;
+        let malformed = match self.stale_after_malformed {
+            0 => String::new(),
+            n => format!(", {n} of them because it can't be read"),
+        };
         write!(
             f,
-            "{} concepts\n  {}% ({}/{}) have a description\n  {}% ({}/{}) have at least one tag\n{graph_line}",
+            "{} concepts\n  {}% ({}/{}) have a description\n  {}% ({}/{}) have at least one tag\n{graph_line}\n  Trust: {unverified} unverified, {machine_confirmed} machine-confirmed, {human_reviewed} human-reviewed\n  {} stale: past their `stale_after`{malformed}",
             self.total_concepts,
             percent(self.with_description, self.total_concepts),
             self.with_description,
@@ -534,6 +577,7 @@ impl fmt::Display for CoverageReport {
             percent(self.with_tags, self.total_concepts),
             self.with_tags,
             self.total_concepts,
+            self.stale,
         )
     }
 }
@@ -566,6 +610,15 @@ pub fn coverage_report(bundle: &Path) -> Result<CoverageReport> {
 /// loaded in memory instead of reading `bundle` fresh — see the
 /// crate-level `# Caching` note.
 pub fn coverage_report_from_concepts(concepts: &[Concept]) -> CoverageReport {
+    coverage_report_at(concepts, chrono::Utc::now())
+}
+
+/// [`coverage_report_from_concepts`], with `now` deciding which concepts
+/// are stale (§5.5).
+pub fn coverage_report_at(
+    concepts: &[Concept],
+    now: chrono::DateTime<chrono::Utc>,
+) -> CoverageReport {
     let total_concepts = concepts.len();
     let with_description = concepts
         .iter()
@@ -602,11 +655,34 @@ pub fn coverage_report_from_concepts(concepts: &[Concept]) -> CoverageReport {
         })
     };
 
+    let mut trust = TrustCounts::default();
+    let mut stale = 0;
+    let mut stale_after_malformed = 0;
+    for concept in concepts {
+        match concept.lifecycle.trust_tier() {
+            okf_parser::TrustTier::Unverified => trust.unverified += 1,
+            okf_parser::TrustTier::MachineConfirmed => trust.machine_confirmed += 1,
+            okf_parser::TrustTier::HumanReviewed => trust.human_reviewed += 1,
+        }
+        match concept.lifecycle.staleness(now) {
+            okf_parser::lifecycle::Staleness::Stale => stale += 1,
+            okf_parser::lifecycle::Staleness::Malformed => {
+                stale += 1;
+                stale_after_malformed += 1;
+            }
+            okf_parser::lifecycle::Staleness::NoDeadline
+            | okf_parser::lifecycle::Staleness::Fresh => {}
+        }
+    }
+
     CoverageReport {
         total_concepts,
         with_description,
         with_tags,
         graph_participation,
+        trust,
+        stale,
+        stale_after_malformed,
     }
 }
 
@@ -1544,6 +1620,83 @@ mod tests {
             "a bundle with nothing but Module/Package concepts should report N/A, not a misleading 0%: {text}"
         );
         assert!(!text.contains("0% (0/0)"));
+    }
+
+    /// A bundle with one concept in each trust tier, one stale concept
+    /// and one whose `stale_after` can't be read.
+    fn trust_bundle() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "functions/a.md",
+            "---\ntype: Rust Function\ntitle: a\ngenerated:\n  by: okf-rs/0.9.0\n  at: \"2026-03-01T00:00:00Z\"\nverified:\n  - by: human:ana\n    at: \"2026-03-02T00:00:00Z\"\nstale_after: \"2026-06-01T00:00:00Z\"\nx-okf-rs-source: src/lib.rs#L1\n---\n\nbody\n",
+        );
+        write(
+            dir.path(),
+            "functions/b.md",
+            "---\ntype: Rust Function\ntitle: b\ngenerated:\n  by: okf-rs/0.9.0\n  at: \"2026-03-01T00:00:00Z\"\nverified:\n  - by: process:ci\n    at: \"2026-03-02T00:00:00Z\"\n  - by: human:ana\n    at: \"2026-02-01T00:00:00Z\"\nstale_after: soon\nx-okf-rs-source: src/lib.rs#L2\n---\n\nbody\n",
+        );
+        write(
+            dir.path(),
+            "functions/c.md",
+            "---\ntype: Rust Function\ntitle: c\nstatus: deprecated\nsuperseded_by: /functions/a.md\nstale_after: \"2027-01-01\"\nx-okf-rs-source: src/lib.rs#L3\n---\n\nbody\n",
+        );
+        dir
+    }
+
+    fn december() -> chrono::DateTime<chrono::Utc> {
+        "2026-12-01T00:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn coverage_counts_trust_tiers_and_stale_concepts() {
+        let dir = trust_bundle();
+        let concepts = load_concepts(dir.path()).unwrap();
+        let report = coverage_report_at(&concepts, december());
+        assert_eq!(
+            report.trust,
+            TrustCounts {
+                unverified: 1,
+                machine_confirmed: 1,
+                human_reviewed: 1,
+            }
+        );
+        assert_eq!((report.stale, report.stale_after_malformed), (2, 1));
+        let text = report.to_string();
+        assert!(
+            text.ends_with("\n  Trust: 1 unverified, 1 machine-confirmed, 1 human-reviewed\n  2 stale: past their `stale_after`, 1 of them because it can't be read"),
+            "{text}"
+        );
+
+        // A year earlier, only the malformed one is stale.
+        let earlier = coverage_report_at(&concepts, "2025-12-01T00:00:00Z".parse().unwrap());
+        assert_eq!((earlier.stale, earlier.stale_after_malformed), (1, 1));
+        assert!(earlier
+            .to_string()
+            .ends_with("  1 stale: past their `stale_after`, 1 of them because it can't be read"));
+
+        let fresh = sample_bundle();
+        let text = coverage(fresh.path()).unwrap();
+        assert!(
+            text.ends_with("\n  Trust: 2 unverified, 0 machine-confirmed, 0 human-reviewed\n  0 stale: past their `stale_after`"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn explore_shows_trust_status_and_staleness() {
+        let dir = trust_bundle();
+        let concepts = load_concepts(dir.path()).unwrap();
+        let a = explore_at(&concepts, "functions/a", december()).unwrap();
+        assert!(
+            a.ends_with("In a call cycle: no\nTrust: human-reviewed, verified by human:ana at 2026-03-02T00:00:00Z\nStale: due for review since 2026-06-01T00:00:00Z"),
+            "{a}"
+        );
+        let c = explore_at(&concepts, "functions/c", december()).unwrap();
+        assert!(
+            c.ends_with("In a call cycle: no\nTrust: unverified\nStatus: deprecated, superseded by /functions/a.md"),
+            "{c}"
+        );
     }
 
     #[test]

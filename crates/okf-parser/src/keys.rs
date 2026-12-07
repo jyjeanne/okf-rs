@@ -41,11 +41,15 @@ pub const GENERATOR: &str = "x-okf-rs-generator";
 
 /// The okf-rs 0.8 keys (OKF 0.2), in concept files and in the root
 /// `index.md`. Only `okf-generator` uses them, to drop them from files that
-/// okf-rs 0.8 wrote, and only until okf-rs 0.10 (D12 rule 3). No reader
-/// accepts them.
+/// okf-rs 0.8 wrote and to find the source file of a concept the upgrade
+/// retires, and only until okf-rs 0.10 (D6, D12 rule 3). No reader accepts
+/// them.
 pub mod legacy {
+    /// Where okf-rs 0.8 recorded a concept's source, now
+    /// [`super::SOURCE`].
+    pub const SOURCE: &str = "resource";
     /// Concept files written by okf-rs 0.8.
-    pub const CONCEPT_KEYS: [&str; 3] = ["resource", "relationships", "visibility"];
+    pub const CONCEPT_KEYS: [&str; 3] = [SOURCE, "relationships", "visibility"];
     /// The root `index.md` written by okf-rs 0.8.
     pub const ROOT_KEYS: [&str; 3] = ["generator_name", "generator_version", "source_revision"];
     /// Marks a root `index.md` written by okf-rs 0.8: `generator_name: okf-rs`.

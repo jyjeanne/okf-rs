@@ -25,10 +25,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # rust-analyzer (with rust-src, for the standard library) runs the
+      # `--lsp` tests in okf-lsp, okf-analyzer and the e2e suite. They skip
+      # without a word when it's missing, so the next step checks it runs.
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt,rust-analyzer,rust-src
           rustup default stable
+
+      - name: Check rust-analyzer
+        run: rust-analyzer --version
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2

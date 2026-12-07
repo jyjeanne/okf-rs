@@ -1,6 +1,6 @@
 # OKF v0.3 migration plan
 
-**Status:** Approved, ready for implementation (2026-12-07, rev 8)
+**Status:** Implemented (PRs 0–5). The 0.9.0 release is next (2026-12-07, rev 9)
 **Decisions:** recorded in [`docs/decisions.md`](decisions.md). The register is in §4.
 **Applies to:** okf-rs 0.8.0, whose bundles declare `okf_version: "0.2"`
 **Target:** OKF v0.3, the only format okf-rs 0.9.0 reads or writes. There is no backward compatibility with v0.2 (D11).
@@ -610,6 +610,21 @@ Changes to existing code:
 - Release notes start with the breaking change (Appendix B.3).
 - Release 0.9.0 with `prepare-release.yml`.
 
+**Status (2026-12-07):** implemented on branch `okf-03/pr5-trust-and-release`, except the release itself, which a maintainer starts with `prepare-release.yml` once the branch is merged. On this repository, `generate` writes 2059 concepts, `validate --all` reports no issue, and `--check-determinism` and `--check-fresh` pass. The whole test suite passes on Windows with `rust-analyzer` installed, so the `--lsp` cases ran too (§6.7). Choices made during implementation:
+
+- `coverage` counts the concepts in each trust tier and the stale ones. A `stale_after` that can't be read counts as stale (§5.5), and the line says how many of the stale concepts that is. `okf_query::coverage_report_at` takes the time, for tests; the commands use the current time.
+- The JSON contracts are `okf-explore/2` and `okf-search-ranked/2`. The new keys follow the version 1 keys, which don't change. A search hit gets `trust_tier`, `status` and `stale`. `explore` also gets `generated_at`, every `verified` event with whether it is `current`, `superseded_by` and `stale_after`. `okf-concepts/1` and `okf-plan-change/1` don't change: their lists stay short, and `explore` gives one concept's trust. `docs/OKF_Agent_Integration_Spec_EN_v1.md` documents every JSON document in a new §4.4.
+- Golden files in `tests/fixtures/json-contracts/` pin the two documents. `okf-query`'s tests compare them byte for byte with a fixed time, and `OKF_RS_UPDATE_GOLDEN=1` rewrites them. Their `.gitattributes` turns off line-ending conversion.
+- `superseded_by` is shown as written, not resolved to a concept id. Following it is Milestone B (§8).
+- Timestamps are shown in RFC 3339 UTC, so a date-only value shows its midnight. One that can't be read is shown as written.
+- The text form of `explore` ends with the same information, which the plan asked for in JSON only: agents read the text form by default. A `Trust:` line gives the tier and the verification that gives it, or how many verifications predate the last change. A `Status:` line appears when the status isn't `stable`, and a `Stale:` line when the concept is due for review.
+- The README's upgrade section is Appendix B.1 as written, after Installation, with one change: "couldn't be read" became "couldn't be read or parsed", because a syntax error also stops the upgrade (PR 4).
+- The release notes are in `docs/release-notes/0.9.0.md`: Appendix B.3 as written, then three items from PRs 4 and 5. `release.yml` now checks out the tag's `docs/release-notes/`, and when there is a file for the version, passes it as `body_path`. GitHub puts it before the notes it generates. This step runs for the first time with the 0.9.0 release.
+- §6.7 was measured against 0.8.0 on the same machine; `benchmarks/okf-03-baseline/README.md` has the numbers. Cold `generate` is 9% slower. A rerun with nothing changed is 78% faster, because nothing is written. A rerun after a change to one file is 41% slower: D12 reads every file for the merge, writes a full staging copy, checks it and deletes the previous bundle, which is the cost §7 expected. `watch` is no slower, and the bundle is 20% larger.
+- The `--lsp` path never worked on Windows. `okf-lsp` sent `file://C:%5C...` as the root URI, and rust-analyzer refuses it at `initialize`. CI didn't install rust-analyzer, so its tests were always skipped. `path_to_uri` now writes `file:///C:/...` on Windows, also for `\\?\` and UNC paths, and a URI the server sends back matches the project whatever the case of the drive letter or the encoding of its `:`. A rust-analyzer test also retries `content modified` (-32801), which the server can answer while it indexes. This fix isn't part of the migration and can go in its own pull request.
+- The okf-rs 0.8 `resource` key, which the upgrade reads to find a retired concept's source file (PR 4), is now `keys::legacy::SOURCE`, so the 0.8 key list is the only place that names the old format.
+- CI now installs rust-analyzer and rust-src in `reusable-test.yml`, on Linux, macOS and Windows, and fails if `rust-analyzer --version` doesn't run, so the `--lsp` cases can't be skipped there without anyone noticing. The release workflow's test run uses the same job, so they run before a release too.
+
 ---
 
 ## 6. Tests
@@ -769,23 +784,23 @@ No v0.2 support of any kind is planned (D11).
 
 ## 9. Definition of done (Milestone A)
 
-- [ ] The v0.3 spec commit is pinned in `docs/specification.md`.
-- [ ] okf-rs writes `okf_version: "0.3"` bundles that pass `validate --all` with no errors or warnings.
-- [ ] No v0.2 reader, v0.2 path fallback or dual key name exists. The only reference to the old format is the 0.8 key list, which is due for removal in 0.10.
-- [ ] Every command that opens a 0.2 bundle prints the upgrade message and exits non-zero, in the CLI and over MCP. A bundle without a declared version is read only if it is conformant and has no okf-rs 0.8 files.
-- [ ] The data-safety guarantees in §4.1 hold. Specifically:
+- [x] The v0.3 spec commit is pinned in `docs/specification.md`.
+- [x] okf-rs writes `okf_version: "0.3"` bundles that pass `validate --all` with no errors or warnings.
+- [x] No v0.2 reader, v0.2 path fallback or dual key name exists. The only reference to the old format is the 0.8 key list, which is due for removal in 0.10.
+- [x] Every command that opens a 0.2 bundle prints the upgrade message and exits non-zero, in the CLI and over MCP. A bundle without a declared version is read only if it is conformant and has no okf-rs 0.8 files.
+- [x] The data-safety guarantees in §4.1 hold. Specifically:
   - every problem is reported before anything is written;
   - a failed or interrupted run leaves the bundle unchanged or restorable;
   - nothing is retired after a partial scan;
   - a body edited by hand is never overwritten without `--discard-body-edits`.
-- [ ] The 10-step scenario (§6.3) and the upgrade suite on real 0.8.0 fixtures (§6.4) pass.
-- [ ] Regeneration without source changes is byte-identical.
-- [ ] Removed and renamed concepts become tombstones, and `--prune` deletes them.
-- [ ] `validate --conformance` passes the upstream reference bundles.
-- [ ] There is one frontmatter parser, one file classifier, one path resolver and one timestamp parser.
-- [ ] `--check-determinism` and `--check-fresh` pass, and `generate` time shows no unexplained slowdown.
-- [ ] `coverage` reports trust tiers and staleness.
-- [ ] `CLAUDE.md`, `docs/specification.md` and the release notes are updated, and `README.md` has the upgrade section.
+- [x] The 10-step scenario (§6.3) and the upgrade suite on real 0.8.0 fixtures (§6.4) pass.
+- [x] Regeneration without source changes is byte-identical.
+- [x] Removed and renamed concepts become tombstones, and `--prune` deletes them.
+- [x] `validate --conformance` passes the upstream reference bundles.
+- [x] There is one frontmatter parser, one file classifier, one path resolver and one timestamp parser.
+- [x] `--check-determinism` and `--check-fresh` pass, and `generate` time shows no unexplained slowdown.
+- [x] `coverage` reports trust tiers and staleness.
+- [x] `CLAUDE.md`, `docs/specification.md` and the release notes are updated, and `README.md` has the upgrade section.
 
 ---
 
@@ -990,6 +1005,8 @@ again.
 ---
 
 ## Revision history
+
+- **2026-12-07, rev 9:** PR 5 done, except the release. The Definition of done (§9) is met. The PR 5 status note records the JSON contracts (`okf-explore/2`, `okf-search-ranked/2`), the §6.7 measurements, and the Windows `--lsp` fix found while running them.
 
 - **2026-12-07, rev 8:** D4: a description okf-rs wrote, recorded by `x-okf-rs-description-hash`, follows the source until a person edits it. `generate --dita` fills descriptions from DITA `shortdesc`, so the rule that every existing description is kept would have frozen them. Updated the D4 table and the PR 3 status.
 - **2026-12-06, rev 7:** a bundle that declares a version above 0.3, or a value that isn't a `<major>.<minor>` version, is read as v0.3 with a warning instead of refused (D11, §12). A bundle with okf-rs 0.8 files is still rejected. Updated the D11 rules, PR 3, the declared-version tests (§6.5) and Appendix B.2.
