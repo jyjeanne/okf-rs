@@ -841,18 +841,21 @@ fn run(command: Command) -> Result<ExitCode> {
 /// relative to `project_root` — not the current directory — since that's
 /// what it was recorded against, so it's joined here rather than left to
 /// resolve against whatever directory the command happens to run from.
-fn resolve_bundle_arg(project_root: &std::path::Path, explicit: Option<PathBuf>) -> PathBuf {
-    let resolved = okf_core::config::resolve_bundle(project_root, explicit);
+fn resolve_bundle_arg(
+    project_root: &std::path::Path,
+    explicit: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let resolved = okf_core::config::resolve_bundle(project_root, explicit)?;
     // The project root is canonical (`\\?\C:\...` on Windows), so the
     // default bundle path is too. Messages name the bundle as the user
     // would write it, so a path inside the current directory is made
     // relative to it.
-    std::env::current_dir()
+    let relative = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
         .ok()
         .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(PathBuf::from))
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or(resolved)
+        .filter(|relative| !relative.as_os_str().is_empty());
+    Ok(relative.unwrap_or(resolved))
 }
 
 fn cmd_init(
@@ -1780,7 +1783,7 @@ fn cmd_validate(
     let project_root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    let bundle = resolve_bundle_arg(&project_root, bundle);
+    let bundle = resolve_bundle_arg(&project_root, bundle)?;
     let report = okf_validator::validate_bundle_with(&bundle, scope)?;
 
     if report.issues.is_empty() {

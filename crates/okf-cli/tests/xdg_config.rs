@@ -87,6 +87,7 @@ fn xdg_project_can_generate_and_query_without_writing_to_project_directory() {
         .path()
         .join("docs/knowledge/index.md")
         .is_file());
+    success(fixture.run(&["validate"]));
 
     let results = success(
         fixture
@@ -238,7 +239,7 @@ fn bad_user_configuration_never_falls_back_to_writing_in_the_project_directory()
     ] {
         let fixture = Fixture::new();
         fixture.write_config(&config);
-        for args in [["init"], ["generate"]] {
+        for args in [["init"], ["generate"], ["validate"]] {
             let output = fixture.run(&args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success());
