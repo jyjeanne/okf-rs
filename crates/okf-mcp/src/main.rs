@@ -11,9 +11,8 @@
 //!
 //! The server is bound to a single project at startup (its first non-flag
 //! argument, or the current directory), the same way `okf-rs search`/
-//! `validate`/`graph` resolve a bundle: an explicit bundle path wins,
-//! otherwise `okf.toml`'s `output` under the project root, otherwise
-//! `knowledge`. Concept-consuming tool calls go through a per-process
+//! `validate`/`graph` resolve their default bundle: user configuration,
+//! then `okf.toml`, then `knowledge`. Concept-consuming tool calls go through a per-process
 //! [`cache::BundleCache`] rather than re-parsing the bundle from scratch
 //! every time — see that module's docs for the freshness guarantee this
 //! still makes: a `generate` run between two calls is always picked up,
@@ -85,10 +84,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Loaded once: `okf.toml` names the bundle and holds `plan-change`'s
-    // `[plan_change]` thresholds, so both come from the same read (and a
-    // malformed file warns once, not once per use).
-    let config = okf_core::config::load(&project_root);
+    // Load the bundle path and plan-change settings once at startup.
+    let config = okf_core::config::load(&project_root)?;
     let bundle = project_root.join(&config.output);
     let plan_change = okf_query::PlanChangeOptions {
         large_blast_radius: config.plan_change.large_blast_radius,
