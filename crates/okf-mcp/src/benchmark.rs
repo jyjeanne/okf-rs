@@ -211,7 +211,7 @@ fn sample_concepts(concepts: &[Concept], sample_size: usize) -> Vec<&Concept> {
 
 /// Runs the full benchmark against `project_root`'s bundle.
 pub fn run(project_root: &Path, sample_size: usize) -> Result<Report> {
-    let bundle = resolve_bundle(project_root, None);
+    let bundle = resolve_bundle(project_root, None)?;
     let concepts = okf_parser::read_bundle(&bundle)
         .with_context(|| format!("reading bundle at {}", bundle.display()))?;
 
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn sample_concepts_only_picks_functions_with_a_caller() {
         let dir = sample_project();
-        let bundle = resolve_bundle(dir.path(), None);
+        let bundle = resolve_bundle(dir.path(), None).unwrap();
         let concepts = okf_parser::read_bundle(&bundle).unwrap();
         let sampled = sample_concepts(&concepts, 5);
         // decode_jwt has a caller (verify_token); verify_token has none
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn sample_concepts_respects_the_size_limit() {
         let dir = sample_project();
-        let bundle = resolve_bundle(dir.path(), None);
+        let bundle = resolve_bundle(dir.path(), None).unwrap();
         let concepts = okf_parser::read_bundle(&bundle).unwrap();
         assert_eq!(sample_concepts(&concepts, 0).len(), 0);
     }

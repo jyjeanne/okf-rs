@@ -2,14 +2,15 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Minimal per-project config written by `okf-rs init` and read by the
-/// other commands so `--output`/bundle paths don't need repeating on every
-/// invocation. `output` is relative to the project root it was recorded
-/// for — see [`load`] for how callers should resolve it. Anything not
-/// found here (or no `okf.toml` at all) falls back to the literal default
-/// `knowledge`.
+mod xdg;
+
+pub use xdg::init_user_project;
+
+/// Per-project settings. Relative output and cache paths are joined to the
+/// project root, not to the current directory or to the configuration file.
 pub struct Config {
     pub output: PathBuf,
+    pub cache: PathBuf,
     /// `okf-rs diff --ci`'s exit-code policy — see [`DiffPolicy`]. Absent
     /// entirely from most `okf.toml` files (it's optional, with sane
     /// defaults); only present once a project has actually opted into a
@@ -27,6 +28,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             output: PathBuf::from("knowledge"),
+            cache: PathBuf::from(".okf-cache.json"),
             diff: DiffPolicy::default(),
             plan_change: PlanChangeConfig::default(),
             agents: AgentsConfig::default(),
@@ -130,6 +132,20 @@ impl PolicyAction {
 
 const CONFIG_FILE: &str = "okf.toml";
 
+/// Loads the project settings. A matching entry in the user configuration
+/// overrides the local output and cache paths. Other settings still come
+/// from `okf.toml`. Invalid user configuration is an error: falling back
+/// could make a write command put files in the project directory unexpectedly.
+pub fn load(project_root: &Path) -> Result<Config> {
+    let user_paths = xdg::load_paths(project_root)?;
+    let mut config = load_local(project_root, user_paths.is_none());
+    if let Some(paths) = user_paths {
+        config.output = paths.output;
+        config.cache = paths.cache;
+    }
+    Ok(config)
+}
+
 /// Loads `<project_root>/okf.toml`, if any. A missing file is the normal,
 /// silent case (most projects haven't run `init`) and falls back to
 /// [`Config::default`]. A file that exists but fails to read or parse is
@@ -142,7 +158,7 @@ const CONFIG_FILE: &str = "okf.toml";
 /// yourself (`project_root.join(config.output)`) before using it, since
 /// this function has no way to know whether the caller's current
 /// directory is `project_root`.
-pub fn load(project_root: &Path) -> Config {
+fn load_local(project_root: &Path, warn_missing_output: bool) -> Config {
     let path = project_root.join(CONFIG_FILE);
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
@@ -168,10 +184,12 @@ pub fn load(project_root: &Path) -> Config {
     let output = match value.get("output").and_then(|v| v.as_str()) {
         Some(output) => PathBuf::from(output),
         None => {
-            eprintln!(
-                "warning: {} has no `output` key; using default \"knowledge\"",
-                path.display()
-            );
+            if warn_missing_output {
+                eprintln!(
+                    "warning: {} has no `output` key; using default \"knowledge\"",
+                    path.display()
+                );
+            }
             Config::default().output
         }
     };
@@ -183,6 +201,7 @@ pub fn load(project_root: &Path) -> Config {
         diff,
         plan_change,
         agents,
+        ..Config::default()
     }
 }
 
@@ -339,13 +358,13 @@ fn with_output_line(existing: &str, output_line: &str) -> String {
     content
 }
 
-/// Resolves a bundle directory the way every okf-rs command does: an
-/// explicit path always wins (used as-is, relative to the caller's
-/// current directory — standard CLI convention); otherwise falls back to
-/// `okf.toml`'s `output`, joined against `project_root` — not the current
-/// directory — since that's what it was recorded against.
-pub fn resolve_bundle(project_root: &Path, explicit: Option<PathBuf>) -> PathBuf {
-    explicit.unwrap_or_else(|| project_root.join(load(project_root).output))
+/// An explicit bundle path is relative to the caller's current directory.
+/// A configured bundle path is relative to the project root.
+pub fn resolve_bundle(project_root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
+    match explicit {
+        Some(path) => Ok(path),
+        None => Ok(project_root.join(load(project_root)?.output)),
+    }
 }
 
 #[cfg(test)]
@@ -359,7 +378,7 @@ mod tests {
     #[test]
     fn missing_config_file_is_every_default() {
         let dir = tempfile::tempdir().unwrap();
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.output, PathBuf::from("knowledge"));
         assert_eq!(config.diff, DiffPolicy::default());
     }
@@ -368,7 +387,7 @@ mod tests {
     fn a_diff_table_absent_from_an_otherwise_valid_config_uses_default_policy() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "output = \"kb\"\n");
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.output, PathBuf::from("kb"));
         assert_eq!(config.diff, DiffPolicy::default());
     }
@@ -380,7 +399,7 @@ mod tests {
             dir.path(),
             "output = \"kb\"\n\n[diff]\nresolver_changes = \"fail\"\nconfidence_changes = \"warn\"\n",
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.diff.resolver_changes, PolicyAction::Fail);
         assert_eq!(config.diff.confidence_changes, PolicyAction::Warn);
     }
@@ -392,7 +411,7 @@ mod tests {
             dir.path(),
             "output = \"kb\"\n\n[diff]\nresolver_changes = \"ignore\"\n",
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.diff.resolver_changes, PolicyAction::Ignore);
         // Not mentioned in the table -- stays at the default, not
         // clobbered to some zero-value.
@@ -406,7 +425,7 @@ mod tests {
             dir.path(),
             "output = \"kb\"\n\n[diff]\nresolver_changes = \"maybe\"\nconfidence_changes = \"fail\"\n",
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         // The bad value doesn't take down the whole table.
         assert_eq!(config.diff.resolver_changes, PolicyAction::Warn);
         assert_eq!(config.diff.confidence_changes, PolicyAction::Fail);
@@ -416,7 +435,7 @@ mod tests {
     fn plan_change_and_agents_tables_default_when_absent() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "output = \"kb\"\n");
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.plan_change, PlanChangeConfig::default());
         assert_eq!(config.plan_change.large_blast_radius, 10);
         assert!(config.plan_change.boundary_terms.is_empty());
@@ -430,7 +449,7 @@ mod tests {
             dir.path(),
             "output = \"kb\"\n\n[plan_change]\nlarge_blast_radius = 25\nboundary_terms = [\"auth\", \"payment\"]\n\n[agents]\nprotocol = true\n",
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.plan_change.large_blast_radius, 25);
         assert_eq!(config.plan_change.boundary_terms, vec!["auth", "payment"]);
         assert!(config.agents.protocol);
@@ -443,7 +462,7 @@ mod tests {
             dir.path(),
             "output = \"kb\"\n\n[plan_change]\nlarge_blast_radius = 0\nboundary_terms = [\"auth\", 3]\n\n[agents]\nprotocol = \"yes\"\n",
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         // 0 would make the rule fire on every plan; rejected.
         assert_eq!(config.plan_change.large_blast_radius, 10);
         // The bad entry is skipped, the good one kept.
@@ -472,7 +491,7 @@ mod tests {
             content,
             "# my comment\noutput = \"new\"\n\n[diff]\nresolver_changes = \"fail\"\n\n[agents]\nprotocol = true\n"
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.output, PathBuf::from("new"));
         assert_eq!(config.diff.resolver_changes, PolicyAction::Fail);
         assert!(config.agents.protocol);
@@ -491,7 +510,7 @@ mod tests {
             content.ends_with("[agents]\r\nprotocol = true\r\n"),
             "{content:?}"
         );
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.output, PathBuf::from(r"docs\kb"));
         assert!(config.agents.protocol);
     }
@@ -509,7 +528,7 @@ mod tests {
             content,
             "output = \"kb\"\n[agents]\nprotocol = true\noutput = \"not-top-level\"\n"
         );
-        assert_eq!(load(dir.path()).output, PathBuf::from("kb"));
+        assert_eq!(load_local(dir.path(), true).output, PathBuf::from("kb"));
     }
 
     #[test]
@@ -520,7 +539,7 @@ mod tests {
         // not lose the rest of an otherwise-valid file.
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "[diff]\nresolver_changes = \"fail\"\n");
-        let config = load(dir.path());
+        let config = load_local(dir.path(), true);
         assert_eq!(config.output, PathBuf::from("knowledge"));
         assert_eq!(config.diff.resolver_changes, PolicyAction::Fail);
     }

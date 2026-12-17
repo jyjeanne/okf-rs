@@ -167,7 +167,7 @@ $ okf-rs search verify_token
  80  verify_token             Rust Method          functions/src/Auth/verify_token
 ```
 
-`okf-rs init` records a project's default output directory in `okf.toml`, so later commands (`generate`, `validate`, `search`) don't need `--output`/`--project` repeated on every call.
+`okf-rs init` records a project's default output directory in `okf.toml`. If you want to keep the bundle and cache outside the project directory, use the [user configuration](#user-configuration).
 
 ### What comes out
 
@@ -238,7 +238,30 @@ cd /path/to/your-existing-project
 okf-rs init .
 ```
 
-This writes `okf.toml` (recording `knowledge/` as the default bundle location, so later commands don't need `--output`/`--project` repeated), and creates or idempotently updates `CLAUDE.md`, `AGENTS.md`, and `.github/copilot-instructions.md` with a marked section pointing AI agents at the bundle — existing content in those files is preserved untouched. Skip the agent files with `okf-rs init . --no-agent-files` if you'd rather add that section yourself, or aren't using an AI agent.
+For unregistered projects, this writes `okf.toml` with `knowledge/` as the default bundle directory. It also adds a marked section to `CLAUDE.md`, `AGENTS.md`, and `.github/copilot-instructions.md`. Pass `--no-agent-files` to skip those three files.
+
+### User configuration
+
+To store the bundle and cache outside your project, run this command from your project directory:
+
+```sh
+okf-rs init --xdg --output ../project-docs/knowledge --cache ../project-docs/.okf-cache.json
+```
+
+This writes to `$XDG_CONFIG_HOME/okf-rs/config.toml` or `~/.config/okf-rs/config.toml` if `XDG_CONFIG_HOME` is unset, empty, or relative. You can also add entries by hand:
+
+```toml
+[[projects]]
+repository = "/home/me/src/project"
+output = "../project-docs/knowledge"
+cache = "../project-docs/.okf-cache.json"
+```
+
+Add one `[[projects]]` entry per project. Set `repository` to your project directory. If this path is relative, it starts in the folder that contains `config.toml`. Relative `output` and `cache` paths start in your project directory.
+
+Run commands from the registered project directory or pass it as the project argument. A matching entry takes precedence over the paths in `okf.toml`. Explicit bundle or output arguments still take precedence over the configured bundle path. An invalid user configuration stops commands that need it.
+
+For registered projects, `init` never writes `okf.toml` or agent files in the project directory. Use `generate` or `watch` to write the bundle and cache to the configured paths. Unregistered projects still use `okf.toml` and a cache in the project root.
 
 ### 3. Generate the bundle
 
@@ -339,7 +362,7 @@ See [MCP server](#mcp-server) below — this is the step that turns "an agent ca
 Usage: okf-rs <COMMAND>
 
 Commands:
-  init      Scan a project and write an `okf.toml` recording defaults for later commands
+  init      Record project defaults in okf.toml or the user configuration
   scan      Recursively scan a repository and report what would be analyzed
   generate  Analyze a repository and write an OKF bundle
   watch     Watch a project and keep its OKF bundle up to date as files change
