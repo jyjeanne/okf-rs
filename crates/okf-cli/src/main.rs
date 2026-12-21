@@ -837,15 +837,17 @@ fn run(command: Command) -> Result<ExitCode> {
 
 /// Resolves the bundle path for a command: an explicit path always wins
 /// (used as-is, relative to the caller's current directory, standard CLI
-/// convention); otherwise falls back to `okf.toml`'s `output`, which is
-/// relative to `project_root` — not the current directory — since that's
-/// what it was recorded against, so it's joined here rather than left to
-/// resolve against whatever directory the command happens to run from.
+/// convention); otherwise uses the configured output, resolved against
+/// `project_root`.
 fn resolve_bundle_arg(
     project_root: &std::path::Path,
     explicit: Option<PathBuf>,
 ) -> Result<PathBuf> {
     let resolved = okf_core::config::resolve_bundle(project_root, explicit)?;
+    Ok(relative_to_current_dir(resolved))
+}
+
+fn relative_to_current_dir(path: PathBuf) -> PathBuf {
     // The project root is canonical (`\\?\C:\...` on Windows), so the
     // default bundle path is too. Messages name the bundle as the user
     // would write it, so a path inside the current directory is made
@@ -853,9 +855,9 @@ fn resolve_bundle_arg(
     let relative = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
         .ok()
-        .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(PathBuf::from))
+        .and_then(|cwd| path.strip_prefix(&cwd).ok().map(PathBuf::from))
         .filter(|relative| !relative.as_os_str().is_empty());
-    Ok(relative.unwrap_or(resolved))
+    relative.unwrap_or(path)
 }
 
 fn cmd_init(
@@ -1121,7 +1123,8 @@ fn cmd_generate(
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
     let config = okf_core::config::load(&project.root)?;
-    let output = output.unwrap_or_else(|| project.root.join(config.output));
+    let output =
+        relative_to_current_dir(output.unwrap_or_else(|| project.root.join(config.output)));
     let cache_path = project.root.join(config.cache);
 
     let mut cache = if no_cache {
@@ -1444,7 +1447,7 @@ fn cmd_check_fresh(
     dita: Option<&std::path::Path>,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
-    let existing = okf_core::config::resolve_bundle(&project.root, output)?;
+    let existing = resolve_bundle_arg(&project.root, output)?;
     if !existing.is_dir() {
         anyhow::bail!(
             "no bundle at {} to check for staleness — run `okf-rs generate` first",
