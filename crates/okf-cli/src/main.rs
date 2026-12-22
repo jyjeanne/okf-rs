@@ -20,15 +20,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan a project and write an `okf.toml` recording defaults for later commands.
+    /// Record project defaults in okf.toml or the user configuration.
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Bundle output directory to record as the project default.
-        #[arg(short, long, default_value = "knowledge")]
-        output: PathBuf,
-        /// Skip writing/updating CLAUDE.md, AGENTS.md, and
-        /// .github/copilot-instructions.md.
+        /// Bundle directory, relative to the project root unless absolute.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Register the project directory in the XDG user configuration without writing to it.
+        /// New entries require --output and --cache.
+        #[arg(long)]
+        xdg: bool,
+        /// Cache file for a user-configured project, relative to the project root unless absolute.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Skip writing/updating CLAUDE.md, AGENTS.md, and .github/copilot-instructions.md.
+        /// User-configured projects always skip these files.
         #[arg(long)]
         no_agent_files: bool,
     },
@@ -58,7 +65,7 @@ enum Command {
     Generate {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Bundle output directory. Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Bundle output directory. Defaults to the configured output, or `knowledge`.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Ignore and don't update the `.okf-cache.json` incremental-index
@@ -194,7 +201,7 @@ enum Command {
     Watch {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Bundle output directory. Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Bundle output directory. Defaults to the configured output, or `knowledge`.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// How long a quiet period must last, in milliseconds, before a
@@ -205,9 +212,9 @@ enum Command {
     /// Validate an OKF bundle: OKF 0.3 conformance, and okf-rs's own
     /// quality checks. Fails on an error of the classes it runs.
     Validate {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
         /// Run only the OKF 0.3 conformance checks. Never fails on a valid
@@ -230,9 +237,9 @@ enum Command {
     /// Search an OKF bundle by symbol, type, or tag.
     Search {
         query: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
         /// Use ranked, relevance-scored full-text search (via Tantivy)
@@ -276,9 +283,9 @@ enum Command {
         /// A concept id, or free text to resolve via ranked search (the
         /// top hit is used).
         query: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -287,9 +294,9 @@ enum Command {
     /// graph. Distinct from `validate`, which is pass/fail rather than a
     /// metrics report.
     Coverage {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -302,9 +309,9 @@ enum Command {
     /// judgment, so this is bounded by the bundle's described-concept
     /// count, not every possible pair.
     SuggestLinks {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
         /// Enrichment endpoint base URL, e.g. `http://localhost:11434/v1`
@@ -415,9 +422,9 @@ enum Command {
     /// document, a single paginated PDF, a DITA topic set, a GraphML graph
     /// (for Gephi/yEd/any other GraphML-reading tool), or an Obsidian vault.
     Docs {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
         /// Output path: a directory for `--format html`/`--format
@@ -457,51 +464,51 @@ enum GraphQuery {
     /// List concepts that directly call the given concept id.
     Callers {
         id: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List concepts the given concept id directly calls.
     Callees {
         id: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List groups of concepts that call each other in a cycle.
     Cycles {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List concepts with no `Calls`/`CalledBy` edge in either direction
     /// (never observed calling anything, and never observed being called).
     Isolated {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List the public API surface (public functions/methods/types).
     Api {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List cross-module dependency edges (which modules call into which).
     Modules {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -509,9 +516,9 @@ enum GraphQuery {
     /// edge counts by kind, and connected components of the
     /// `Calls`/`CalledBy` graph.
     Stats {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -519,9 +526,9 @@ enum GraphQuery {
     Path {
         from: String,
         to: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -535,9 +542,9 @@ enum GraphQuery {
     Explain {
         from: String,
         to: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -545,18 +552,18 @@ enum GraphQuery {
     /// from the package dependency graph (layer 0 = depends on nothing
     /// else in the bundle).
     Layers {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List domain boundaries: clusters of packages that depend on each
     /// other, directly or transitively.
     Domains {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -567,18 +574,18 @@ enum GraphQuery {
     /// connection is weak relative to how strongly each already
     /// collaborates within its own cluster.
     Communities {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
     /// List design patterns detected via structural/naming heuristics
     /// (Builder, Singleton, Factory, Visitor).
     Patterns {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -587,9 +594,9 @@ enum GraphQuery {
     /// a `*Controller`-named type, a `*Model`/`*Entity`-named type, an
     /// `emit_*`/`on_*`-named function).
     Features {
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
     },
@@ -601,9 +608,9 @@ enum GraphQuery {
     /// Risk thresholds come from `okf.toml`'s `[plan_change]` table.
     PlanChange {
         id: String,
-        /// Defaults to the value in `okf.toml`, or `knowledge`.
+        /// Defaults to the configured output, or `knowledge`.
         bundle: Option<PathBuf>,
-        /// Project directory to look up `okf.toml` in (not the bundle itself).
+        /// Project root used to look up the configured output (not the bundle itself).
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
         /// Output format.
@@ -628,8 +635,16 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Init {
             path,
             output,
+            xdg,
+            cache,
             no_agent_files,
-        } => cmd_init(&path, &output, no_agent_files),
+        } => cmd_init(
+            &path,
+            output.as_deref(),
+            xdg,
+            cache.as_deref(),
+            no_agent_files,
+        ),
         Command::Scan { path } => cmd_scan(&path),
         Command::ColdCrateProbe { path } => cmd_cold_crate_probe(&path),
         Command::Generate {
@@ -766,11 +781,11 @@ fn run(command: Command) -> Result<ExitCode> {
             bundle,
             project,
         } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::explore(&bundle, &query))
         }
         Command::Coverage { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::coverage(&bundle))
         }
         Command::SuggestLinks {
@@ -822,43 +837,57 @@ fn run(command: Command) -> Result<ExitCode> {
 
 /// Resolves the bundle path for a command: an explicit path always wins
 /// (used as-is, relative to the caller's current directory, standard CLI
-/// convention); otherwise falls back to `okf.toml`'s `output`, which is
-/// relative to `project_root` — not the current directory — since that's
-/// what it was recorded against, so it's joined here rather than left to
-/// resolve against whatever directory the command happens to run from.
-fn resolve_bundle_arg(project_root: &std::path::Path, explicit: Option<PathBuf>) -> PathBuf {
-    let resolved = okf_core::config::resolve_bundle(project_root, explicit);
+/// convention); otherwise uses the configured output, resolved against
+/// `project_root`.
+fn resolve_bundle_arg(
+    project_root: &std::path::Path,
+    explicit: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let resolved = okf_core::config::resolve_bundle(project_root, explicit)?;
+    Ok(relative_to_current_dir(resolved))
+}
+
+fn relative_to_current_dir(path: PathBuf) -> PathBuf {
     // The project root is canonical (`\\?\C:\...` on Windows), so the
     // default bundle path is too. Messages name the bundle as the user
     // would write it, so a path inside the current directory is made
     // relative to it.
-    std::env::current_dir()
+    let relative = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
         .ok()
-        .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(PathBuf::from))
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or(resolved)
+        .and_then(|cwd| path.strip_prefix(&cwd).ok().map(PathBuf::from))
+        .filter(|relative| !relative.as_os_str().is_empty());
+    relative.unwrap_or(path)
 }
 
 fn cmd_init(
     path: &std::path::Path,
-    output: &std::path::Path,
+    output: Option<&std::path::Path>,
+    xdg: bool,
+    cache: Option<&std::path::Path>,
     no_agent_files: bool,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
-    let config_path = okf_core::config::write_default(&project.root, output)?;
+    let user_config = okf_core::config::init_user_project(&project.root, xdg, output, cache)?;
     println!(
         "Initialized okf-rs project at {} ({} source files detected)",
         project.root.display(),
         project.files.len()
     );
+    if let Some(config_path) = user_config {
+        println!("Using {}", config_path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let output = output.unwrap_or_else(|| std::path::Path::new("knowledge"));
+    let config_path = okf_core::config::write_default(&project.root, output)?;
     println!("Wrote {}", config_path.display());
 
     if !no_agent_files {
         let output_display = output.display().to_string();
         // Read after `write_default`, which keeps every setting but `output`,
         // so the flag reflects the config as `init` leaves it.
-        let protocol = okf_core::config::load(&project.root).agents.protocol;
+        let protocol = okf_core::config::load(&project.root)?.agents.protocol;
         let agent_files =
             okf_generator::write_agent_entrypoints(&project.root, &output_display, protocol)?;
         for file in agent_files {
@@ -988,14 +1017,6 @@ fn skip_reason_summary(skips: &okf_analyzer::ProbeSkips) -> String {
     }
 }
 
-/// Where `generate` persists its incremental-indexing cache: a hidden
-/// file at the project root, sibling to `okf.toml`, so it survives
-/// between invocations regardless of `--output`. Not part of the OKF
-/// bundle itself (it's not `.md`, and lives outside `--output` entirely)
-/// — a purely local, disposable performance cache, safe to delete or
-/// `.gitignore` like `target/`.
-const CACHE_FILE: &str = ".okf-cache.json";
-
 /// The `--enrich*` flags bundled together, so `cmd_generate` takes one
 /// parameter for them instead of four.
 struct EnrichArgs {
@@ -1101,8 +1122,10 @@ fn cmd_generate(
     destructive: Destructive,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
-    let output = resolve_bundle_arg(&project.root, output);
-    let cache_path = project.root.join(CACHE_FILE);
+    let config = okf_core::config::load(&project.root)?;
+    let output =
+        relative_to_current_dir(output.unwrap_or_else(|| project.root.join(config.output)));
+    let cache_path = project.root.join(config.cache);
 
     let mut cache = if no_cache {
         okf_analyzer::AnalysisCache::default()
@@ -1424,7 +1447,7 @@ fn cmd_check_fresh(
     dita: Option<&std::path::Path>,
 ) -> Result<ExitCode> {
     let project = Project::load(path)?;
-    let existing = resolve_bundle_arg(&project.root, output);
+    let existing = resolve_bundle_arg(&project.root, output)?;
     if !existing.is_dir() {
         anyhow::bail!(
             "no bundle at {} to check for staleness — run `okf-rs generate` first",
@@ -1708,7 +1731,7 @@ fn cmd_suggest_links(
     enrich_api_key: Option<String>,
     candidates: usize,
 ) -> Result<ExitCode> {
-    let bundle = resolve_query_bundle(bundle, project);
+    let bundle = resolve_query_bundle(bundle, project)?;
     let config = resolve_enrich_config(enrich_base_url, enrich_model, enrich_api_key)?;
     let client = okf_enrich::EnrichClient::new(config);
     print_query_result(okf_query::suggest_links(&bundle, &client, candidates))
@@ -1726,8 +1749,9 @@ fn cmd_watch(
     let project_root = path
         .canonicalize()
         .with_context(|| format!("failed to resolve project root {}", path.display()))?;
-    let output = resolve_bundle_arg(&project_root, output);
-    let cache_path = project_root.join(CACHE_FILE);
+    let config = okf_core::config::load(&project_root)?;
+    let output = output.unwrap_or_else(|| project_root.join(config.output));
+    let cache_path = project_root.join(config.cache);
 
     println!(
         "Watching {} for changes (bundle: {}, Ctrl+C to stop)...",
@@ -1762,7 +1786,7 @@ fn cmd_validate(
     let project_root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    let bundle = resolve_bundle_arg(&project_root, bundle);
+    let bundle = resolve_bundle_arg(&project_root, bundle)?;
     let report = okf_validator::validate_bundle_with(&bundle, scope)?;
 
     if report.issues.is_empty() {
@@ -1801,13 +1825,12 @@ fn cmd_validate(
 }
 
 /// Resolves `bundle`/`project` the same way `validate` does — an explicit
-/// bundle path wins, otherwise `okf.toml`'s recorded output relative to
-/// the (canonicalized) project root.
-fn resolve_query_bundle(bundle: Option<PathBuf>, project: &std::path::Path) -> PathBuf {
+/// bundle path wins, otherwise the configured output relative to the project root.
+fn resolve_query_bundle(bundle: Option<PathBuf>, project: &std::path::Path) -> Result<PathBuf> {
     let project_root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    resolve_bundle_arg(&project_root, bundle)
+    okf_core::config::resolve_bundle(&project_root, bundle)
 }
 
 /// Prints an `okf-query` result the same way every `search`/`graph`
@@ -1846,7 +1869,7 @@ fn cmd_search(
     ranked: bool,
     semantic: SemanticSearchArgs,
 ) -> Result<ExitCode> {
-    let bundle = resolve_query_bundle(bundle, project);
+    let bundle = resolve_query_bundle(bundle, project)?;
     if semantic.enabled {
         let config = resolve_enrich_config(semantic.base_url, semantic.model, semantic.api_key)?;
         let client = okf_enrich::EnrichClient::new(config);
@@ -1870,7 +1893,7 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
             bundle,
             project,
         } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_callers(&bundle, &id))
         }
         GraphQuery::Callees {
@@ -1878,27 +1901,27 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
             bundle,
             project,
         } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_callees(&bundle, &id))
         }
         GraphQuery::Cycles { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_cycles(&bundle))
         }
         GraphQuery::Isolated { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_isolated(&bundle))
         }
         GraphQuery::Api { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_api(&bundle))
         }
         GraphQuery::Modules { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_modules(&bundle))
         }
         GraphQuery::Stats { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_stats(&bundle))
         }
         GraphQuery::Path {
@@ -1907,7 +1930,7 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
             bundle,
             project,
         } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_path(&bundle, &from, &to))
         }
         GraphQuery::Explain {
@@ -1916,27 +1939,27 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
             bundle,
             project,
         } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::explain(&bundle, &from, &to))
         }
         GraphQuery::Layers { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_layers(&bundle))
         }
         GraphQuery::Domains { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_domains(&bundle))
         }
         GraphQuery::Communities { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_communities(&bundle))
         }
         GraphQuery::Patterns { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_patterns(&bundle))
         }
         GraphQuery::Features { bundle, project } => {
-            let bundle = resolve_query_bundle(bundle, &project);
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::graph_features(&bundle))
         }
         GraphQuery::PlanChange {
@@ -1945,8 +1968,8 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
             project,
             format,
         } => {
-            let options = plan_change_options(&project);
-            let bundle = resolve_query_bundle(bundle, &project);
+            let options = plan_change_options(&project)?;
+            let bundle = resolve_query_bundle(bundle, &project)?;
             print_query_result(okf_query::plan_change(&bundle, &id, &options).map(|plan| {
                 match format {
                     PlanChangeFormat::Json => plan.to_json(),
@@ -1960,15 +1983,15 @@ fn cmd_graph(query: GraphQuery) -> Result<ExitCode> {
 /// `okf.toml`'s `[plan_change]` table, copied into the `okf-query` options
 /// type (`okf-query` doesn't depend on `okf-core`, so it can't read the
 /// config itself).
-fn plan_change_options(project: &std::path::Path) -> okf_query::PlanChangeOptions {
+fn plan_change_options(project: &std::path::Path) -> Result<okf_query::PlanChangeOptions> {
     let project_root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    let config = okf_core::config::load(&project_root).plan_change;
-    okf_query::PlanChangeOptions {
+    let config = okf_core::config::load(&project_root)?.plan_change;
+    Ok(okf_query::PlanChangeOptions {
         large_blast_radius: config.large_blast_radius,
         boundary_terms: config.boundary_terms,
-    }
+    })
 }
 
 fn cmd_docs(
@@ -1977,7 +2000,7 @@ fn cmd_docs(
     output: Option<PathBuf>,
     format: DocsFormat,
 ) -> Result<ExitCode> {
-    let bundle = resolve_query_bundle(bundle, project);
+    let bundle = resolve_query_bundle(bundle, project)?;
     let concepts = okf_query::load_concepts(&bundle)?;
     match format {
         DocsFormat::Html => {
@@ -2216,7 +2239,7 @@ fn cmd_diff_bundles(
         .with_context(|| format!("reading bundle at {}", bundle_b.display()))?;
 
     let report = okf_analyzer::diff(&concepts_a, &concepts_b);
-    let policy = okf_core::config::load(project).diff;
+    let policy = okf_core::config::load(project)?.diff;
     let summary = okf_analyzer::ci_summary(&report);
     let resolver_only_rate = okf_analyzer::resolver_only_rate(&report);
     let (text, failed) = render_ci_report(
@@ -2246,7 +2269,7 @@ fn cmd_diff_ci(
     from_ref: &str,
     to_ref: &str,
 ) -> Result<ExitCode> {
-    let policy = okf_core::config::load(path).diff;
+    let policy = okf_core::config::load(path)?.diff;
     let summary = okf_analyzer::ci_summary(report);
     // Computed from the full `DiffReport` (not `summary`) -- see
     // `okf_analyzer::resolver_only_rate`'s own docs for why: `CiSummary`'s

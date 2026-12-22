@@ -72,6 +72,12 @@ impl AnalysisCache {
     pub fn save(&mut self, path: &Path) -> anyhow::Result<()> {
         self.version = CACHE_VERSION.to_string();
         let content = serde_json::to_string_pretty(self)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(path, content)?;
         Ok(())
     }
