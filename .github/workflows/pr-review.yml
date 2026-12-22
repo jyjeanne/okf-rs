@@ -7,6 +7,9 @@ name: okf-rs Review
 # AI judgment call and not a hard requirement of this project's own
 # tooling to use elsewhere.
 #
+# Reports are also available in the job summary. Fork and Dependabot PRs
+# cannot normally post comments because their tokens are read-only.
+#
 # Optional merge gating: set the `OKF_FAIL_ON_RISK` repository or
 # organization variable to a blast-radius threshold (e.g. `10`) to fail
 # this check when a changed concept's blast radius reaches it; leave it
@@ -68,12 +71,21 @@ jobs:
           else
             ./target/release/okf-rs review "$BASE_SHA" "$HEAD_SHA" . > review.md
           fi
-        # The report must still be posted even if `--fail-on-risk` made
+        # The report must still be published even if `--fail-on-risk` made
         # this step exit non-zero -- the risk gate itself is enforced by
-        # the separate step below, after the comment is already posted.
+        # the separate step below, after publishing the report.
         continue-on-error: true
 
+      - name: Publish review summary
+        run: |
+          if [ -s review.md ]; then
+            cat review.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "okf-rs review did not produce a report." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Post or update PR comment
+        if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]'
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           header: okf-rs-review
@@ -82,5 +94,5 @@ jobs:
       - name: Enforce risk gate
         if: steps.review.outcome == 'failure'
         run: |
-          echo "okf-rs review reported a change at or above the configured OKF_FAIL_ON_RISK blast-radius threshold; see the PR comment for details." >&2
+          echo "okf-rs review failed or reported a change at or above the configured OKF_FAIL_ON_RISK blast-radius threshold; see the job summary for details." >&2
           exit 1
